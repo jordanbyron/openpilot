@@ -78,6 +78,12 @@ class Events:
     # Low speed cancels cruise on some cars while steering remains available.
     return any(e != EventName.speedTooLow and ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) for e in self.events)
 
+  def requires_lateral_takeover(self) -> bool:
+    """Soft faults where steering alone cannot safely continue through the grace period."""
+    return any(e in (EventName.steerTempUnavailable, EventName.steerTimeLimit, EventName.processNotRunning,
+                     EventName.commIssue, EventName.cameraMalfunction, EventName.bigModelFailed,
+                     EventName.excessiveActuation, EventName.calibrationInvalid, EventName.espActive) for e in self.events)
+
   def create_alerts(self, event_types: list[str], callback_args=None):
     if callback_args is None:
       callback_args = []

@@ -69,14 +69,14 @@ class ExcessiveActuationCheck:
 class AlwaysOnLateralGate:
   """Always On Lateral arming, mirroring FrogPilot's frogpilot_card gating: cruise main on, a driving gear,
   any calibration progress, no immediate-disable event (speedTooLow excepted), and not braking below the
-  pause speed unless stopped. Steer faults are handled downstream in controlsd's latActive, as in FrogPilot."""
+  pause speed unless stopped. The state machine owns the takeover countdown."""
 
   @staticmethod
   def update(CS: car.CarState, events: Events, cal_perc: int, pause_speed: float) -> bool:
     if not (CS.canValid and CS.cruiseState.available):
       return False
 
-    if CS.gearShifter in NON_DRIVING_GEARS:
+    if CS.steerFaultTemporary or CS.steerFaultPermanent or CS.gearShifter in NON_DRIVING_GEARS:
       return False
 
     if cal_perc < 1:

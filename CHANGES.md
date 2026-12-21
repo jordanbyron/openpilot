@@ -10,7 +10,8 @@ Settings → Toggles on 3/3X. The switches take effect at car initialization. Th
 brake pause speed can change during a drive.
 
 The paths below are relative to `openpilot/` for openpilot code and `opendbc_repo/`
-for car interfaces and panda safety. The panda submodule stays at the release pin.
+for car interfaces and safety checks. The panda firmware is based on the release pin
+`2ac5253d` with a separate steering-only heartbeat signal. Use all three pinned revisions together.
 The release runs the safety hooks on two copies of the state. Each copy holds its own
 AOL permission and Subaru configuration. Only the torque steering check uses AOL.
 The release's always-on sleep detection is independent of the fork's engaged driver
@@ -100,8 +101,8 @@ reports `UIStatus.ENGAGED`, so both UIs draw the full engaged lateral view (path
 torque bar, camera saturation, driver-monitoring icon). The comma 3/3X swaps its green border for teal
 to tell the modes apart; the comma 4 has no status border, so it looks exactly as when engaged.
 
-`AlwaysOnLateralGate` (`selfdrive/selfdrived/helpers.py`) mirrors FrogPilot's
-`frogpilot_card` gating exactly: cuts AOL on CAN invalid, cruise unavailable,
+The AOL gate in `selfdrive/selfdrived/helpers.py` blocks steering for invalid CAN,
+temporary or permanent steering faults, cruise unavailable,
 park/reverse/neutral/unknown gear, `extrinsicsCalibration.calPerc < 1`, any `ET.IMMEDIATE_DISABLE` event
 other than `speedTooLow`, and brake pressed below `AlwaysOnLateralPauseSpeed` while moving.
 
@@ -111,13 +112,22 @@ grace period for alerts never grants steering permission. Losing that match whil
 steering triggers a takeover alert, as do other immediate faults that cut AOL.
 Normal brake pauses and cruise-main cancellation do not trigger the fault alert.
 
-Steering feedback follows `carControl.latActive`. The UI restart locks, panda heartbeat
-and relay shutdown treat AOL as engaged. Cruise and longitudinal control continue to
-use the standard engagement state.
+Steering feedback follows `carControl.latActive`. The restart locks and relay shutdown
+treat AOL as engaged. Heartbeat request `0xf3` carries ordinary engagement in parameter 1
+and lateral assistance in parameter 2. Either arms the backup siren, but only parameter 1
+counts for panda's three-tick controls permission timeout. Older firmware ignores
+parameter 2, so it cannot provide the steering-only backup siren.
 
-Policy notes:
-- **SOFT_DISABLE does not cut AOL**, as in FrogPilot. Steer faults drop `latActive` in controlsd and
-  it returns on the next clean frame, as in FrogPilot; there is no cooldown.
+### Fault handling during steering-only operation
+
+- A slow but live and valid panda message stream uses the normal communication rate
+  warning. A missing, invalid or mismatched safety state still blocks steering immediately.
+- Recoverable soft faults warn the driver and allow up to three seconds for recovery.
+  Canceling cruise during that countdown preserves the time remaining. Steering
+  cannot start or restart while a soft fault persists.
+- Steering loss, missing processes, unavailable model data, camera malfunction, excessive
+  actuation, invalid calibration and active stability control require immediate takeover.
+  Steering can resume once the fault clears and all arming conditions are satisfied.
 - **A gas-pedal press (`ET.USER_DISABLE`) does not stop AOL**, and the default pause speed is `0.0`,
   meaning a brake press never pauses steering. Pause options are 0/5/10/15 mph.
 - With AOL enabled, one invalid checked frame sets

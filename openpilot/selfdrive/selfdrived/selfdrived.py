@@ -131,7 +131,6 @@ class SelfdriveD:
     self.not_running_prev = None
     self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.panda_ready = False
-    self.always_on_lateral = False
     self.aol_gate = AlwaysOnLateralGate()
     self.recalibrating_seen = False
     self.startup_cruise_checked = False
@@ -174,8 +173,11 @@ class SelfdriveD:
 
     # ControlsReady starts configuration. AOL must wait for the matching state before ramping torque.
     invalid_rx = any(ps.safetyRxChecksInvalid for ps in states)
-    self.panda_ready = bool(configs) and len(states) >= len(configs) and self.sm.all_checks(['pandaStates']) and not (mismatch or invalid_rx)
-    lost_lateral_safety = self.always_on_lateral and not self.panda_ready
+    # Average frequency is handled by commIssueAvgFreq. A slow but live, valid
+    # state with matching settings is not a configuration mismatch.
+    current = self.sm.alive['pandaStates'] and self.sm.valid['pandaStates']
+    self.panda_ready = bool(configs) and len(states) >= len(configs) and current and not (mismatch or invalid_rx)
+    lost_lateral_safety = self.state_machine.always_on_lateral and not self.panda_ready
     if (mismatch and self.sm.frame * DT_CTRL > 10.) or invalid_rx or self.mismatch_counter >= 200 or lost_lateral_safety:
       self.events.add(EventName.controlsMismatch)
 
@@ -558,7 +560,7 @@ class SelfdriveD:
     ss.state = self.state_machine.state
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
     ss.personality = self.personality
-    ss.alwaysOnLateral = self.always_on_lateral
+    ss.alwaysOnLateral = self.state_machine.always_on_lateral
 
     ss.alertText1 = self.AM.current_alert.alert_text_1
     ss.alertText2 = self.AM.current_alert.alert_text_2
@@ -582,12 +584,19 @@ class SelfdriveD:
     CS = self.data_sample()
     self.update_events(CS)
 
-    self.always_on_lateral = self.always_on_lateral_available and self.initialized and not self.CP.passive and self.panda_ready and \
-                             self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc,
-                                                  self.always_on_lateral_pause_speed)
-
     if not self.CP.passive and self.initialized:
-      self.enabled, self.active = self.state_machine.update(self.events, self.always_on_lateral)
+      request_lateral = False
+      if self.always_on_lateral_available:
+        # A settling model can suppress generic comm alerts. Never use an old
+        # prediction for steering-only operation while the model is unavailable.
+        if not (self.sm.alive['modelV2'] and self.sm.valid['modelV2']) and EventName.commIssue not in self.events.names:
+          self.events.add(EventName.commIssue)
+        # CarEvents can suppress the normal fault alert after driver override.
+        if self.state_machine.always_on_lateral and not self.enabled and CS.steerFaultTemporary and EventName.steerTempUnavailable not in self.events.names:
+          self.events.add(EventName.steerTempUnavailable)
+        request_lateral = self.panda_ready and self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc,
+                                                                   self.always_on_lateral_pause_speed)
+      self.enabled, self.active = self.state_machine.update(self.events, request_lateral)
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)

@@ -4,7 +4,8 @@ from opendbc.car.subaru.interface import CarInterface
 from opendbc.car.subaru.values import CAR
 from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
-from openpilot.selfdrive.selfdrived.state import StateMachine
+from openpilot.selfdrive.selfdrived.state import StateMachine, State, SOFT_DISABLE_TIME
+from openpilot.common.realtime import DT_CTRL
 from openpilot.cereal import log
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
@@ -15,8 +16,7 @@ from openpilot.selfdrive.selfdrived.helpers import AlwaysOnLateralGate
 EventName = log.OnroadEvent.EventName
 GearShifter = car.CarState.GearShifter
 
-# FrogPilot parity: only immediate-disable events cut always-on lateral (speedTooLow excepted).
-# Soft-disable events do not; those are left to the engaged state machine, as in FrogPilot.
+# The raw gate checks vehicle eligibility. The state machine handles soft-disable timing.
 SOFT_DISABLE_EVENTS = (EventName.cameraMalfunction, EventName.processNotRunning, EventName.selfdrivedLagging,
                        EventName.modeldLagging, EventName.excessiveActuation, EventName.steerTempUnavailable)
 IMMEDIATE_DISABLE_EVENTS = (EventName.controlsMismatch, EventName.canError, EventName.steerUnavailable)
@@ -99,49 +99,145 @@ class TestAlwaysOnLateralGate(OpenpilotTestCase):
     assert self._update()
 
   @parameterized.expand(SOFT_DISABLE_EVENTS + USER_DISABLE_AND_NO_ENTRY_ONLY_EVENTS)
-  def test_survives_soft_disable_user_disable_and_no_entry_events(self, event):
+  def test_vehicle_gate_leaves_soft_disables_to_state_machine(self, event):
     self.events.add(event)
     assert self._update()
 
   @parameterized.expand(["steerFaultTemporary", "steerFaultPermanent"])
-  def test_steer_faults_are_not_gated_here(self, fault):
-    # as in FrogPilot, latActive in controlsd drops on a steer fault and returns on the next clean frame
-    assert self._update(make_CS(**{fault: True}))
+  def test_steer_faults_block_lateral_status(self, fault):
+    assert not self._update(make_CS(**{fault: True}))
 
 
 class TestLateralSafety(OpenpilotTestCase):
-  def test_panda_must_confirm_configuration_before_steering(self):
+  def setup_method(self):
     CP = CarInterface.get_non_essential_params(CAR.SUBARU_IMPREZA)
     CP.alternativeExperience = ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL
     sd = SelfdriveD(CP)
     sd.initialized = True
     sd.sm.frame = 50  # inside the safety configuration grace period
-    sd.sm.data["extrinsicsCalibration"] = log.ExtrinsicsCalibration.new_message(calPerc=100)
-    sd.sm.alive["pandaStates"] = sd.sm.valid["pandaStates"] = sd.sm.freq_ok["pandaStates"] = True
+    sd.sm.data["extrinsicsCalibration"] = log.ExtrinsicsCalibration.new_message(calPerc=100, calStatus="calibrated")
+    sd.sm.data["pandaStates"] = [log.PandaState.new_message(safetyModel="subaru", alternativeExperience=CP.alternativeExperience)]
+    for service in sd.sm.services:
+      sd.sm.alive[service] = sd.sm.valid[service] = sd.sm.freq_ok[service] = True
+    self.sd = sd
+    self.cs = make_CS()
+    self.sample = patch.object(sd, "data_sample", return_value=self.cs)
+    self.sample.start()
+    self.addCleanup(self.sample.stop)
+
+  def test_panda_must_confirm_configuration_before_steering(self):
+    sd = self.sd
 
     def step(*, missing=False, **changes):
-      values = {"safetyModel": "subaru", "safetyParam": 0, "alternativeExperience": CP.alternativeExperience}
+      values = {"safetyModel": "subaru", "safetyParam": 0, "alternativeExperience": sd.CP.alternativeExperience}
       sd.sm.data["pandaStates"] = [] if missing else [log.PandaState.new_message(**(values | changes))]
-      sd.events.clear()
       sd.step()
-      return sd.always_on_lateral
+      return sd.state_machine.always_on_lateral
 
-    with patch.object(sd, "data_sample", return_value=make_CS()), patch.object(sd, "update_events", side_effect=lambda cs: sd.update_panda_events()):
-      assert not step(missing=True)
-      assert not step(safetyModel="noOutput")
-      assert not step(safetyModel="elm327")
-      assert not step(safetyParam=8)
-      assert not step(alternativeExperience=0)
-      assert EventName.controlsMismatch not in sd.events.names
-      assert not step(safetyRxChecksInvalid=True)
-      assert step()
-      assert not sd.enabled
-      assert not step(alternativeExperience=0)
-      assert EventName.controlsMismatch in sd.events.names
-      assert ET.IMMEDIATE_DISABLE in sd.state_machine.current_alert_types
-      assert step()
-      sd.sm.alive["pandaStates"] = False
-      assert not step()
+    assert not step(missing=True)
+    assert not step(safetyModel="noOutput")
+    assert not step(safetyModel="elm327")
+    assert not step(safetyParam=8)
+    assert not step(alternativeExperience=0)
+    assert EventName.controlsMismatch not in sd.events.names
+    assert not step(safetyRxChecksInvalid=True)
+    assert step()
+    assert not sd.enabled
+    assert not step(alternativeExperience=0)
+    assert EventName.controlsMismatch in sd.events.names
+    assert ET.IMMEDIATE_DISABLE in sd.state_machine.current_alert_types
+    assert step()
+    sd.sm.alive["pandaStates"] = False
+    assert not step()
+
+  @parameterized.expand([False, True])
+  def test_frequency_dip_recovers_without_mismatch(self, cruise):
+    sd = self.sd
+    self.cs.cruiseState.enabled = cruise
+    sd.enabled = sd.active = cruise
+    sd.state_machine.state = State.enabled if cruise else State.disabled
+    sd.step()
+    assert sd.state_machine.always_on_lateral
+    sd.sm.freq_ok["pandaStates"] = False
+    sd.step()
+    assert EventName.controlsMismatch not in sd.events.names
+    assert EventName.commIssueAvgFreq in sd.events.names
+    assert sd.state_machine.state == (State.softDisabling if cruise else State.disabled)
+    assert sd.enabled == cruise
+    assert sd.state_machine.always_on_lateral
+    assert ET.SOFT_DISABLE in sd.state_machine.current_alert_types
+    sd.sm.freq_ok["pandaStates"] = True
+    sd.step()
+    assert sd.state_machine.state == (State.enabled if cruise else State.disabled)
+    assert sd.state_machine.soft_disable_timer == 0
+    assert sd.state_machine.always_on_lateral
+    assert ET.SOFT_DISABLE not in sd.state_machine.current_alert_types
+
+  def test_frequency_check_respects_model_settling(self):
+    sd = self.sd
+    sd.step()
+    sd.big_model_ready_t = float("inf")
+    sd.sm.freq_ok["pandaStates"] = False
+    sd.step()
+    assert sd.state_machine.always_on_lateral
+    assert EventName.controlsMismatch not in sd.events.names
+    assert EventName.commIssueAvgFreq not in sd.events.names
+
+  @parameterized.expand(["alive", "valid"])
+  def test_model_loss_during_settling(self, check):
+    sd = self.sd
+    sd.step()
+    assert sd.state_machine.always_on_lateral
+    sd.big_model_ready_t = float("inf")
+    getattr(sd.sm, check)["modelV2"] = False
+    sd.step()
+    assert not sd.state_machine.always_on_lateral
+    assert ET.SOFT_DISABLE in sd.state_machine.current_alert_types
+
+  def test_steering_fault_stops_and_alerts_even_after_override(self):
+    sd = self.sd
+    sd.step()
+    assert sd.state_machine.always_on_lateral
+    self.cs.steeringPressed = self.cs.steerFaultTemporary = True
+    sd.step()
+    assert not sd.state_machine.always_on_lateral
+    assert EventName.steerTempUnavailable in sd.events.names
+    assert ET.SOFT_DISABLE in sd.state_machine.current_alert_types
+
+
+class TestLateralFaults(OpenpilotTestCase):
+  @parameterized.expand([EventName.excessiveActuation, EventName.processNotRunning, EventName.espActive,
+                         EventName.commIssue, EventName.cameraMalfunction, EventName.calibrationInvalid])
+  def test_unsafe_to_continue(self, event):
+    machine, events = StateMachine(), Events()
+    machine.update(events, True)
+    events.add(event)
+    assert machine.update(events, True) == (False, False)
+    assert not machine.always_on_lateral
+    alerts = events.create_alerts([ET.SOFT_DISABLE], [None, None, None, False, machine.soft_disable_timer, None])
+    assert ET.SOFT_DISABLE in machine.current_alert_types
+    assert alerts[0].audible_alert == log.SelfdriveState.AudibleAlert.warningImmediateSystem
+    machine.update(events, True)
+    assert not machine.always_on_lateral
+
+  @parameterized.expand([False, True])
+  def test_timeout_does_not_restart_when_cruise_drops(self, cruise):
+    machine, events = StateMachine(), Events()
+    machine.state = State.enabled if cruise else State.disabled
+    machine.update(events, True)
+    events.add(EventName.commIssueAvgFreq)
+    for frame in range(int(SOFT_DISABLE_TIME / DT_CTRL)):
+      if cruise and frame == 100:
+        events.add(EventName.buttonCancel)
+      machine.update(events, True)
+      assert machine.always_on_lateral
+      assert ET.SOFT_DISABLE in machine.current_alert_types
+    for _ in range(3):
+      machine.update(events, True)
+      assert not machine.always_on_lateral
+    events.clear()
+    machine.update(events, True)
+    assert machine.always_on_lateral
 
   @parameterized.expand([EventName.controlsMismatch, EventName.steerUnavailable, EventName.canError, EventName.relayMalfunction])
   def test_steering_loss_alerts_once(self, event):
