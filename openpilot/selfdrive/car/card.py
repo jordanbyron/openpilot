@@ -18,6 +18,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
 
@@ -91,6 +92,7 @@ class Car:
           break
 
       alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
+      increased_steer_torque = self.params.get_bool("SubaruImprezaTorque")
 
       cached_params = None
       cached_params_raw = self.params.get("CarParamsCache")
@@ -98,7 +100,8 @@ class Car:
         with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
           cached_params = _cached_params
 
-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
+      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
+                        increased_steer_torque=increased_steer_torque)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
       self.CP = self.CI.CP
 
@@ -113,10 +116,21 @@ class Car:
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
     controller_available = self.CI.CC is not None and openpilot_enabled_toggle and not self.CP.dashcamOnly
     self.CP.passive = not controller_available or self.CP.dashcamOnly
+
+    # panda only honors this bit on Subaru (opendbc/safety/modes/subaru.h sets aol_supported); keep the
+    # openpilot side scoped to match, so no other brand ever runs with a mismatched alternativeExperience
+    if controller_available and self.CP.brand == "subaru" and self.params.get_bool("AlwaysOnLateral"):
+      self.CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL
+
     if self.CP.passive:
       safety_config = structs.CarParams.SafetyConfig()
       safety_config.safetyModel = structs.CarParams.SafetyModel.noOutput
       self.CP.safetyConfigs = [safety_config]
+
+    # after the passive block so the flag never lands on a CP whose safetyConfigs was replaced by noOutput,
+    # and before CarParams is written so panda and openpilot agree for the whole ignition cycle
+    if not self.CP.passive and self.CP.brand == "subaru" and self.params.get_bool("SubaruSNG"):
+      self.CI.enable_stop_and_go(self.CP)
 
     if self.CP.secOcRequired:
       # Copy user key if available

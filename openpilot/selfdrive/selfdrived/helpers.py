@@ -1,16 +1,21 @@
 import math
 from enum import StrEnum, auto
 
-from openpilot.cereal import messaging
+from openpilot.cereal import log, messaging
 from opendbc.car.structs import car
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.locationd.helpers import Pose
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
 from opendbc.car.lateral import ISO_LATERAL_ACCEL
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
+from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS
 
 MIN_EXCESSIVE_ACTUATION_COUNT = int(0.25 / DT_CTRL)
 MIN_ENGAGE_BUFFER = int(1 / DT_CTRL)
+
+GearShifter = car.CarState.GearShifter
+NON_DRIVING_GEARS = (GearShifter.unknown, GearShifter.park, GearShifter.neutral, GearShifter.reverse)
+EventName = log.OnroadEvent.EventName
 
 
 class ExcessiveActuationType(StrEnum):
@@ -59,3 +64,28 @@ class ExcessiveActuationCheck:
         excessive_type = ExcessiveActuationType.LATERAL
 
     return excessive_type
+
+
+class AlwaysOnLateralGate:
+  """Always On Lateral arming, mirroring FrogPilot's frogpilot_card gating: cruise main on, a driving gear,
+  any calibration progress, no immediate-disable event (speedTooLow excepted), and not braking below the
+  pause speed unless stopped. Steer faults are handled downstream in controlsd's latActive, as in FrogPilot."""
+
+  @staticmethod
+  def update(CS: car.CarState, events: Events, cal_perc: int, pause_speed: float) -> bool:
+    if not (CS.canValid and CS.cruiseState.available):
+      return False
+
+    if CS.gearShifter in NON_DRIVING_GEARS:
+      return False
+
+    if cal_perc < 1:
+      return False
+
+    if any(ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) and e != EventName.speedTooLow for e in events.names):
+      return False
+
+    if CS.brakePressed and CS.vEgo < pause_speed and not CS.standstill:
+      return False
+
+    return True

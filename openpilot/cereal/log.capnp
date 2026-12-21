@@ -829,6 +829,7 @@ struct SelfdriveState {
 
   # configurable driving settings
   personality @11 :LongitudinalPersonality;
+  alwaysOnLateral @14 :Bool;
 
   enum AudibleAlert {
     none @0;

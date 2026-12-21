@@ -6,6 +6,9 @@ from openpilot.system.ui.widgets.scroller_tici import Scroller
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.layouts.settings.initial_cruise_speed import InitialCruiseSpeedControl
+from openpilot.selfdrive.ui.layouts.settings.subaru import AOL_PAUSE_SPEEDS_MPH, nearest_pause_speed_index, \
+                                                           pause_speed_ms, aol_available, impreza_torque_available, sng_available
+from openpilot.common.constants import CV
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
 
@@ -26,6 +29,19 @@ DESCRIPTIONS = {
     "without a turn signal activated while driving over 31 mph (50 km/h)."
   ),
   "AlwaysOnDM": tr_noop("Enable driver monitoring even when openpilot is not engaged."),
+  "AlwaysOnLateral": tr_noop(
+    "Keep openpilot steering whenever the car's cruise control main switch is on, even when openpilot is not engaged " +
+    "or after a brake press. Steering still stops in reverse/park, while calibrating, and on any fault."
+  ),
+  "AlwaysOnLateralPauseSpeed": tr_noop("Pause Always-On Lateral while the brake is pressed below this speed. Off never pauses."),
+  "SubaruImprezaTorque": tr_noop(
+    "Raise the maximum steering torque on the 2017-19 Impreza / 2018-19 Crosstrek by 50% (2047 to 3071) with rescaled lateral gains. " +
+    "This exceeds the stock limit; panda safety permits it only while this is on."
+  ),
+  "SubaruSNG": tr_noop(
+    "Automatically resume from an EyeSight hold when the lead car pulls away, by mimicking a light throttle tap. " +
+    "Only for gen1 EyeSight cars using stock cruise control. Does nothing if you stopped with the brake pedal."
+  ),
   'RecordFront': tr_noop("Upload data from the cabin camera and help improve the driver monitoring algorithm."),
   "IsMetric": tr_noop("Display speed in km/h instead of mph."),
   "RecordAudio": tr_noop("Record and store microphone audio while driving. The audio will be included in the dashcam video in comma connect."),
@@ -56,6 +72,24 @@ class TogglesLayout(Widget):
         DESCRIPTIONS["IsLdwEnabled"],
         "warning.png",
         False,
+      ),
+      "AlwaysOnLateral": (
+        lambda: tr("Always-On Lateral"),
+        DESCRIPTIONS["AlwaysOnLateral"],
+        "chffr_wheel.png",
+        True,
+      ),
+      "SubaruImprezaTorque": (
+        lambda: tr("Increased Steer Torque (Impreza/Crosstrek)"),
+        DESCRIPTIONS["SubaruImprezaTorque"],
+        "chffr_wheel.png",
+        True,
+      ),
+      "SubaruSNG": (
+        lambda: tr("Subaru Stop and Go"),
+        DESCRIPTIONS["SubaruSNG"],
+        "chffr_wheel.png",
+        True,
       ),
       "AlwaysOnDM": (
         lambda: tr("Always-On Driver Monitoring"),
@@ -94,6 +128,22 @@ class TogglesLayout(Widget):
     )
 
     self._toggles: dict[str, ListItem] = {}
+    is_metric = self._params.get_bool("IsMetric")
+    if is_metric:
+      pause_labels = [f"{round(mph * CV.MPH_TO_KPH)} km/h" for mph in AOL_PAUSE_SPEEDS_MPH[1:]]
+    else:
+      pause_labels = [f"{mph} mph" for mph in AOL_PAUSE_SPEEDS_MPH[1:]]
+
+    self._aol_pause_setting = multiple_button_item(
+      lambda: tr("Always-On Lateral Pause Speed"),
+      lambda: tr(DESCRIPTIONS["AlwaysOnLateralPauseSpeed"]),
+      buttons=[lambda: tr("Off"), *pause_labels],
+      button_width=255,
+      callback=self._set_aol_pause_speed,
+      selected_index=nearest_pause_speed_index(self._params.get("AlwaysOnLateralPauseSpeed", return_default=True)),
+      icon="chffr_wheel.png"
+    )
+
     self._initial_cruise_speed = ListItem(
       title=lambda: tr("Initial Max Speed"),
       description=lambda: tr("Max speed when engaging openpilot. If you are already driving faster, your current speed is used. " +
@@ -135,6 +185,9 @@ class TogglesLayout(Widget):
         self._toggles["LongitudinalPersonality"] = self._long_personality_setting
         self._toggles["InitialCruiseSpeedKph"] = self._initial_cruise_speed
 
+      if param == "AlwaysOnLateral":
+        self._toggles["AlwaysOnLateralPauseSpeed"] = self._aol_pause_setting
+
     self._scroller = Scroller(list(self._toggles.values()), line_separator=True, spacing=0)
 
     ui_state.add_engaged_transition_callback(self._update_toggles)
@@ -145,6 +198,11 @@ class TogglesLayout(Widget):
       if personality != ui_state.personality and ui_state.started:
         self._long_personality_setting.action_item.set_selected_button(personality)
       ui_state.personality = personality
+
+      # the needs_restart loop in _update_toggles only keys off ui_state.engaged, so AOL's lock is re-asserted here
+      if "AlwaysOnLateral" not in self._locked_toggles:
+        aol = ui_state.started and ui_state.sm["selfdriveState"].alwaysOnLateral
+        self._toggles["AlwaysOnLateral"].action_item.set_enabled(not (ui_state.engaged or aol))
 
   def show_event(self):
     super().show_event()
@@ -158,12 +216,31 @@ class TogglesLayout(Widget):
     if ui_state.CP is not None:
       self._long_personality_setting.action_item.set_enabled(ui_state.has_longitudinal_control)
 
+    aol = aol_available(ui_state.CP)
+    self._toggles["AlwaysOnLateral"].set_visible(aol)
+    self._toggles["AlwaysOnLateralPauseSpeed"].set_visible(aol)
+    if ui_state.CP is not None and not aol:
+      self._params.remove("AlwaysOnLateral")
+
+    impreza_torque = impreza_torque_available(ui_state.CP)
+    self._toggles["SubaruImprezaTorque"].set_visible(impreza_torque)
+    if ui_state.CP is not None and not impreza_torque:
+      self._params.remove("SubaruImprezaTorque")
+
+    sng = sng_available(ui_state.CP)
+    self._toggles["SubaruSNG"].set_visible(sng)
+    if ui_state.CP is not None and not sng:
+      self._params.remove("SubaruSNG")
+
     # TODO: make a param control list item so we don't need to manage internal state as much here
     # refresh toggles from params to mirror external changes
     for param in self._toggle_defs:
       self._toggles[param].action_item.set_state(self._params.get_bool(param))
 
-    # these toggles need restart, block while engaged
+    # these toggles need restart, block while engaged.
+    # Known, accepted race: this transiently re-enables AlwaysOnLateral while AOL is active but openpilot
+    # is not engaged. _update_state re-asserts that lock on the next selfdriveState tick, and the param is
+    # only re-read at Car.__init__, so a tap inside the window cannot change live steering.
     for toggle_def in self._toggle_defs:
       if self._toggle_defs[toggle_def][3] and toggle_def not in self._locked_toggles:
         self._toggles[toggle_def].action_item.set_enabled(not ui_state.engaged)
@@ -181,3 +258,6 @@ class TogglesLayout(Widget):
 
   def _set_longitudinal_personality(self, button_index: int):
     self._params.put("LongitudinalPersonality", button_index, block=True)
+
+  def _set_aol_pause_speed(self, button_index: int):
+    self._params.put("AlwaysOnLateralPauseSpeed", pause_speed_ms(button_index), block=True)
