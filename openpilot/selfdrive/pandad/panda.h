@@ -43,6 +43,18 @@ struct can_frame {
 };
 
 
+// Only full engagement renews controls_allowed. Either signal arms the backup siren.
+struct PandaHeartbeat {
+  bool enabled = false;
+  bool lateral = false;
+
+  bool engaged() const { return enabled || lateral; }
+
+  static PandaHeartbeat from_state(cereal::SelfdriveState::Reader state) {
+    return {state.getEnabled(), state.getAlwaysOnLateral()};
+  }
+};
+
 class Panda {
 private:
   std::unique_ptr<PandaSpiHandle> handle;
@@ -71,7 +83,7 @@ public:
   std::optional<std::vector<uint8_t>> get_firmware_version();
   bool up_to_date();
   void set_power_saving(bool power_saving);
-  void send_heartbeat(bool engaged);
+  void send_heartbeat(PandaHeartbeat heartbeat);
   void set_can_fd_auto(uint16_t bus, bool enabled);
   void can_send(const capnp::List<cereal::CanData>::Reader &can_data_list);
   bool can_receive(std::vector<can_frame>& out_vec);

@@ -7,11 +7,6 @@
 
 void pandad_main_thread(std::string serial);
 
-// Both the heartbeat siren and relay shutdown must account for steering without cruise.
-inline bool panda_engaged(cereal::SelfdriveState::Reader state) {
-  return state.getEnabled() || state.getAlwaysOnLateral();
-}
-
 class PandaSafety {
 public:
   PandaSafety(Panda *panda) : panda_(panda) {}

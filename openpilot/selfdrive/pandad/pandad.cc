@@ -244,14 +244,14 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
-void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool is_onroad, bool spoofing_started) {
+void process_panda_state(Panda *panda, PubMaster *pm, PandaHeartbeat heartbeat, bool is_onroad, bool spoofing_started) {
   auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
     return;
   }
 
-  panda->send_heartbeat(engaged);
+  panda->send_heartbeat(heartbeat);
 }
 
 void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, bool is_onroad) {
@@ -347,7 +347,7 @@ void pandad_run(Panda *panda) {
   SubMaster sm({"selfdriveState", "deviceState"});
   PubMaster pm({"can", "pandaStates", "peripheralState"});
   PandaSafety panda_safety(panda);
-  bool engaged = false;
+  PandaHeartbeat heartbeat;
   bool is_onroad = false;
 
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
@@ -362,11 +362,11 @@ void pandad_run(Panda *panda) {
     // Process panda state at 10 Hz
     if (rk.frame() % 10 == 0) {
       sm.update(0);
-      engaged = sm.allAliveAndValid({"selfdriveState"}) && panda_engaged(sm["selfdriveState"].getSelfdriveState());
+      heartbeat = sm.allAliveAndValid({"selfdriveState"}) ? PandaHeartbeat::from_state(sm["selfdriveState"].getSelfdriveState()) : PandaHeartbeat{};
       if (sm.updated("deviceState")) {
         is_onroad = sm["deviceState"].getDeviceState().getStarted();
       }
-      process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started);
+      process_panda_state(panda, &pm, heartbeat, is_onroad, spoofing_started);
       panda_safety.configureSafetyMode(is_onroad);
     }
 
@@ -390,7 +390,7 @@ void pandad_run(Panda *panda) {
   }
 
   // Close relay on exit to prevent a fault
-  if (is_onroad && !engaged) {
+  if (is_onroad && !heartbeat.engaged()) {
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
 
