@@ -130,6 +130,7 @@ class SelfdriveD:
     self.logged_comm_issue = None
     self.not_running_prev = None
     self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
+    self.panda_ready = False
     self.always_on_lateral = False
     self.aol_gate = AlwaysOnLateralGate()
     self.recalibrating_seen = False
@@ -155,6 +156,28 @@ class SelfdriveD:
       self.events.add(EventName.carUnrecognized, static=True)
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
+
+  def update_panda_events(self):
+    """Check safety configuration before steering, even during pandad's startup grace period."""
+    states = self.sm['pandaStates']
+    configs = self.CP.safetyConfigs
+    mismatch = False
+    for i, panda in enumerate(states):
+      if i < len(configs):
+        mismatch |= (panda.safetyModel != configs[i].safetyModel or panda.safetyParam != configs[i].safetyParam or
+                     panda.alternativeExperience != self.CP.alternativeExperience)
+      else:
+        mismatch |= panda.safetyModel not in IGNORED_SAFETY_MODES
+
+      if log.PandaState.FaultType.relayMalfunction in panda.faults:
+        self.events.add(EventName.relayMalfunction)
+
+    # ControlsReady starts configuration. AOL must wait for the matching state before ramping torque.
+    invalid_rx = any(ps.safetyRxChecksInvalid for ps in states)
+    self.panda_ready = bool(configs) and len(states) >= len(configs) and self.sm.all_checks(['pandaStates']) and not (mismatch or invalid_rx)
+    lost_lateral_safety = self.always_on_lateral and not self.panda_ready
+    if (mismatch and self.sm.frame * DT_CTRL > 10.) or invalid_rx or self.mismatch_counter >= 200 or lost_lateral_safety:
+      self.events.add(EventName.controlsMismatch)
 
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
@@ -340,21 +363,7 @@ class SelfdriveD:
                                                     LaneChangeState.laneChangeFinishing):
       self.events.add(EventName.laneChange)
 
-    for i, pandaState in enumerate(self.sm['pandaStates']):
-      # All pandas must match the list of safetyConfigs, and if outside this list, must be silent or noOutput
-      if i < len(self.CP.safetyConfigs):
-        safety_mismatch = pandaState.safetyModel != self.CP.safetyConfigs[i].safetyModel or \
-                          pandaState.safetyParam != self.CP.safetyConfigs[i].safetyParam or \
-                          pandaState.alternativeExperience != self.CP.alternativeExperience
-      else:
-        safety_mismatch = pandaState.safetyModel not in IGNORED_SAFETY_MODES
-
-      # safety mismatch allows some time for pandad to set the safety mode and publish it back from panda
-      if (safety_mismatch and self.sm.frame*DT_CTRL > 10.) or pandaState.safetyRxChecksInvalid or self.mismatch_counter >= 200:
-        self.events.add(EventName.controlsMismatch)
-
-      if log.PandaState.FaultType.relayMalfunction in pandaState.faults:
-        self.events.add(EventName.relayMalfunction)
+    self.update_panda_events()
 
     # Handle HW and system malfunctions
     # Order is very intentional here. Be careful when modifying this.
@@ -573,7 +582,7 @@ class SelfdriveD:
     CS = self.data_sample()
     self.update_events(CS)
 
-    self.always_on_lateral = self.always_on_lateral_available and self.initialized and not self.CP.passive and \
+    self.always_on_lateral = self.always_on_lateral_available and self.initialized and not self.CP.passive and self.panda_ready and \
                              self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc,
                                                   self.always_on_lateral_pause_speed)
 

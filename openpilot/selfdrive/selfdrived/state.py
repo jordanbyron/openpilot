@@ -13,6 +13,7 @@ class StateMachine:
     self.current_alert_types = [ET.PERMANENT]
     self.state = State.disabled
     self.soft_disable_timer = 0
+    self.always_on_lateral = False
 
   def update(self, events: Events, always_on_lateral: bool = False):
     # decrement the soft disable timer at every step, as it's reset on
@@ -20,6 +21,8 @@ class StateMachine:
     self.soft_disable_timer = max(0, self.soft_disable_timer - 1)
 
     self.current_alert_types = [ET.PERMANENT]
+    lost_lateral = self.always_on_lateral and not always_on_lateral
+    self.always_on_lateral = always_on_lateral
 
     # ENABLED, SOFT DISABLING, PRE ENABLING, OVERRIDING
     if self.state != State.disabled:
@@ -76,7 +79,10 @@ class StateMachine:
 
     # DISABLED
     elif self.state == State.disabled:
-      if events.contains(ET.ENABLE):
+      # Losing steering needs the same takeover alert even if cruise was never engaged.
+      if lost_lateral and events.disables_always_on_lateral():
+        self.current_alert_types.append(ET.IMMEDIATE_DISABLE)
+      elif events.contains(ET.ENABLE):
         if events.contains(ET.NO_ENTRY):
           self.current_alert_types.append(ET.NO_ENTRY)
 

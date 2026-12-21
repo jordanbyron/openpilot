@@ -74,6 +74,10 @@ class Events:
   def contains(self, event_type: str) -> bool:
     return any(event_type in EVENTS.get(e, {}) for e in self.events)
 
+  def disables_always_on_lateral(self) -> bool:
+    # Low speed cancels cruise on some cars while steering remains available.
+    return any(e != EventName.speedTooLow and ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) for e in self.events)
+
   def create_alerts(self, event_types: list[str], callback_args=None):
     if callback_args is None:
       callback_args = []

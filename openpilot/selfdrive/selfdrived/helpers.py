@@ -8,7 +8,7 @@ from openpilot.selfdrive.locationd.helpers import Pose
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
 from opendbc.car.lateral import ISO_LATERAL_ACCEL
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
-from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS
+from openpilot.selfdrive.selfdrived.events import Events
 
 MIN_EXCESSIVE_ACTUATION_COUNT = int(0.25 / DT_CTRL)
 MIN_ENGAGE_BUFFER = int(1 / DT_CTRL)
@@ -82,7 +82,7 @@ class AlwaysOnLateralGate:
     if cal_perc < 1:
       return False
 
-    if any(ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) and e != EventName.speedTooLow for e in events.names):
+    if events.disables_always_on_lateral():
       return False
 
     if CS.brakePressed and CS.vEgo < pause_speed and not CS.standstill:

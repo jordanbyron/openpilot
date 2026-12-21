@@ -1,8 +1,15 @@
+from unittest.mock import patch
+
+from opendbc.car.subaru.interface import CarInterface
+from opendbc.car.subaru.values import CAR
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
+from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
+from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.cereal import log
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
 from opendbc.car.structs import car
-from openpilot.selfdrive.selfdrived.events import Events
+from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import AlwaysOnLateralGate
 
 EventName = log.OnroadEvent.EventName
@@ -100,3 +107,56 @@ class TestAlwaysOnLateralGate(OpenpilotTestCase):
   def test_steer_faults_are_not_gated_here(self, fault):
     # as in FrogPilot, latActive in controlsd drops on a steer fault and returns on the next clean frame
     assert self._update(make_CS(**{fault: True}))
+
+
+class TestLateralSafety(OpenpilotTestCase):
+  def test_panda_must_confirm_configuration_before_steering(self):
+    CP = CarInterface.get_non_essential_params(CAR.SUBARU_IMPREZA)
+    CP.alternativeExperience = ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL
+    sd = SelfdriveD(CP)
+    sd.initialized = True
+    sd.sm.frame = 50  # inside the safety configuration grace period
+    sd.sm.data["extrinsicsCalibration"] = log.ExtrinsicsCalibration.new_message(calPerc=100)
+    sd.sm.alive["pandaStates"] = sd.sm.valid["pandaStates"] = sd.sm.freq_ok["pandaStates"] = True
+
+    def step(*, missing=False, **changes):
+      values = {"safetyModel": "subaru", "safetyParam": 0, "alternativeExperience": CP.alternativeExperience}
+      sd.sm.data["pandaStates"] = [] if missing else [log.PandaState.new_message(**(values | changes))]
+      sd.events.clear()
+      sd.step()
+      return sd.always_on_lateral
+
+    with patch.object(sd, "data_sample", return_value=make_CS()), patch.object(sd, "update_events", side_effect=lambda cs: sd.update_panda_events()):
+      assert not step(missing=True)
+      assert not step(safetyModel="noOutput")
+      assert not step(safetyModel="elm327")
+      assert not step(safetyParam=8)
+      assert not step(alternativeExperience=0)
+      assert EventName.controlsMismatch not in sd.events.names
+      assert not step(safetyRxChecksInvalid=True)
+      assert step()
+      assert not sd.enabled
+      assert not step(alternativeExperience=0)
+      assert EventName.controlsMismatch in sd.events.names
+      assert ET.IMMEDIATE_DISABLE in sd.state_machine.current_alert_types
+      assert step()
+      sd.sm.alive["pandaStates"] = False
+      assert not step()
+
+  @parameterized.expand([EventName.controlsMismatch, EventName.steerUnavailable, EventName.canError, EventName.relayMalfunction])
+  def test_steering_loss_alerts_once(self, event):
+    machine, events = StateMachine(), Events()
+    machine.update(events, True)
+    events.add(event)
+    machine.update(events, False)
+    alerts = events.create_alerts(machine.current_alert_types)
+    assert any(a.event_type == ET.IMMEDIATE_DISABLE and a.audible_alert != log.SelfdriveState.AudibleAlert.none for a in alerts)
+    machine.update(events, False)
+    assert ET.IMMEDIATE_DISABLE not in machine.current_alert_types
+
+  def test_normal_pause_does_not_request_takeover(self):
+    machine, events = StateMachine(), Events()
+    machine.update(events, True)
+    events.add(EventName.speedTooLow)
+    machine.update(events, False)
+    assert ET.IMMEDIATE_DISABLE not in machine.current_alert_types
