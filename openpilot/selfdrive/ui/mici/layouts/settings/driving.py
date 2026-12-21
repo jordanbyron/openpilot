@@ -69,7 +69,7 @@ class DrivingLayoutMici(NavScroller):
 
     enable_openpilot.set_enabled(lambda: not ui_state.engaged)
     always_on_dm_toggle.set_enabled(not ui_state.params.get_bool("AlwaysOnDMLock"))
-    self._always_on_lateral_toggle.set_enabled(lambda: not (ui_state.engaged or self._aol_active))
+    self._always_on_lateral_toggle.set_enabled(lambda: not ui_state.engaged)
     self._impreza_torque_toggle.set_enabled(lambda: not ui_state.engaged)
     self._subaru_sng_toggle.set_enabled(lambda: not ui_state.engaged)
 
@@ -78,10 +78,6 @@ class DrivingLayoutMici(NavScroller):
       gui_app.set_show_fps(True)
 
     ui_state.add_engaged_transition_callback(self._update_toggles)
-
-  @property
-  def _aol_active(self) -> bool:
-    return ui_state.started and ui_state.sm["selfdriveState"].alwaysOnLateral
 
   def _pause_speed_labels(self) -> list[str]:
     if ui_state.params.get_bool("IsMetric"):

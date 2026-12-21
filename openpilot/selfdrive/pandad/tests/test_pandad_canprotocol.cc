@@ -2,7 +2,7 @@
 
 #include "common/tests/native_test.h"
 #include "openpilot/cereal/messaging/messaging.h"
-#include "selfdrive/pandad/panda.h"
+#include "selfdrive/pandad/pandad.h"
 
 struct PandaTest : public Panda {
   PandaTest(int can_list_size, cereal::PandaState::PandaType hw_type);
@@ -95,7 +95,20 @@ void PandaTest::test_can_recv(uint32_t rx_chunk_size) {
   }
 }
 
+void test_heartbeat_engagement() {
+  MessageBuilder msg;
+  auto state = msg.initEvent().initSelfdriveState();
+  CHECK(!panda_engaged(state.asReader()));
+  state.setAlwaysOnLateral(true);
+  CHECK(panda_engaged(state.asReader()));
+  state.setEnabled(true);
+  CHECK(panda_engaged(state.asReader()));
+  state.setAlwaysOnLateral(false);
+  CHECK(panda_engaged(state.asReader()));
+}
+
 void test_can_protocol() {
+  test_heartbeat_engagement();
   for (auto hw_type : {cereal::PandaState::PandaType::DOS, cereal::PandaState::PandaType::RED_PANDA}) {
     for (int can_list_size : {1, 3, 5, 10, 30, 60, 100, 200}) {
       PandaTest send_test(can_list_size, hw_type);

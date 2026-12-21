@@ -26,7 +26,7 @@ moves. Gen2 and all other platforms keep their stock limits.
 |---|---|
 | Param | `SubaruImprezaTorque` `{PERSISTENT, BOOL}` |
 | `SubaruSafetyFlags.IMPREZA_TORQUE` | `8` (into `safetyParam`) |
-| `SubaruFlags.IMPREZA_TORQUE` | `128` (into `CP.flags`, runtime-only) |
+| `SubaruFlags.IMPREZA_TORQUE` | `512` (into `CP.flags`, runtime-only) |
 | C | `SUBARU_PARAM_IMPREZA_TORQUE = 8`, `subaru_impreza_torque` |
 
 Panda holds the real limit: `SUBARU_IMPREZA_STEERING_LIMITS` is selected in `subaru_tx_hook` only
@@ -97,14 +97,23 @@ so on this car driver override is handled entirely by the unchanged driver-torqu
 `SelfdriveState.alwaysOnLateral`; controlsd, driver monitoring and the UI consume it. No new
 sockets. While AOL steers and openpilot is disengaged, `ui_state` sets `always_on_lateral_only` and
 reports `UIStatus.ENGAGED`, so both UIs draw the full engaged lateral view (path, lane lines, wheel,
-torque bar, camera saturation, driver-monitoring icon). `ui_state.engaged` still follows `ss.enabled`,
-so settings locks and engage callbacks are unaffected. The comma 3/3X swaps its green border for teal
+torque bar, camera saturation, driver-monitoring icon). The comma 3/3X swaps its green border for teal
 to tell the modes apart; the comma 4 has no status border, so it looks exactly as when engaged.
 
 `AlwaysOnLateralGate` (`selfdrive/selfdrived/helpers.py`) mirrors FrogPilot's
 `frogpilot_card` gating exactly: cuts AOL on CAN invalid, cruise unavailable,
 park/reverse/neutral/unknown gear, `extrinsicsCalibration.calPerc < 1`, any `ET.IMMEDIATE_DISABLE` event
 other than `speedTooLow`, and brake pressed below `AlwaysOnLateralPauseSpeed` while moving.
+
+The 1.0 port also checks that the panda state is current and matches the requested
+safety model, parameters and alternative experience before allowing AOL. The startup
+grace period for alerts never grants steering permission. Losing that match while
+steering triggers a takeover alert, as do other immediate faults that cut AOL.
+Normal brake pauses and cruise-main cancellation do not trigger the fault alert.
+
+Steering feedback follows `carControl.latActive`. The UI restart locks, panda heartbeat
+and relay shutdown treat AOL as engaged. Cruise and longitudinal control continue to
+use the standard engagement state.
 
 Policy notes:
 - **SOFT_DISABLE does not cut AOL**, as in FrogPilot. Steer faults drop `latActive` in controlsd and
@@ -131,15 +140,16 @@ calibration required) is in the `crosstrek-fp` branch history.
 ## Bit allocation
 
 `SubaruSafetyFlags` 1/2/4 (GEN2 / LONG / PREGLOBAL_REVERSED_DRIVER_TORQUE) are untouched.
-Torque and SNG are live simultaneously on a Crosstrek, so they must not alias — an earlier draft
-gave both `SubaruFlags` bit 128, which would have silently enabled one from the other.
+Bit 128 in `SubaruFlags` belongs to blind-spot monitoring. Older xt builds reused it for
+raised torque, so detecting blind-spot monitoring could select 3071 in the controller
+while panda still enforced 2047. Both flag enums now reject duplicate values.
 
 | Feature | `SubaruSafetyFlags` | `SubaruFlags` |
 |---|---|---|
-| Impreza torque | `8` | `128` |
+| Impreza torque | `8` | `512` |
 | SNG | `16` | `256` |
 
-All three on ⇒ `safetyParam == 24`, `alternativeExperience == 32`, `CP.flags` includes `384`.
+All three on ⇒ `safetyParam == 24`, `alternativeExperience == 32`, `CP.flags` includes `768`.
 This is the pair `selfdrived.py` compares against `pandaStates` every cycle; a mismatch raises
 `controlsMismatch`.
 
@@ -154,7 +164,8 @@ would corrupt other brands' `CarParams`.
 **Do not reorder, and do not skip to public roads.** Enable one feature per drive; only after each
 has passed alone should all three run together.
 
-**0. All toggles off.** Confirm byte-identical stock behavior: `safetyParam == 0`,
+**0. All toggles off.** With and without blind-spot monitoring, confirm a 2047
+controller limit on the 2019 Crosstrek and stock safety settings: `safetyParam == 0`,
 `alternativeExperience == 0`, no `controlsMismatch`, no `relayMalfunction`, no EyeSight
 `Cruise_Fault`, `pandaStates[0]` matching `carParams`.
 

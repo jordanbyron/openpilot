@@ -136,7 +136,9 @@ class UIState:
 
   @property
   def engaged(self) -> bool:
-    return self.started and self.sm["selfdriveState"].enabled
+    # Keep restart and power controls locked while either form of assistance is engaged.
+    ss = self.sm["selfdriveState"]
+    return self.started and (ss.enabled or ss.alwaysOnLateral)
 
   def is_onroad(self) -> bool:
     return self.started
@@ -202,7 +204,7 @@ class UIState:
       state = ss.state
 
       # AOL steering with openpilot disengaged renders as ENGAGED so the lateral overlays (path, lane lines,
-      # wheel, torque bar) draw exactly as when engaged; ui_state.engaged still follows ss.enabled
+      # wheel, torque bar) draw exactly as when engaged
       self.always_on_lateral_only = ss.alwaysOnLateral and not ss.enabled
 
       if state in (log.SelfdriveState.OpenpilotState.preEnabled, log.SelfdriveState.OpenpilotState.overriding):

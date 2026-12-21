@@ -152,7 +152,6 @@ class TogglesLayout(Widget):
       icon="speed_limit.png",
     )
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
-    self._locked_toggles = set()
     for param, (title, desc, icon, needs_restart) in self._toggle_defs.items():
       toggle = toggle_item(
         title,
@@ -166,17 +165,16 @@ class TogglesLayout(Widget):
         locked = self._params.get_bool(param + "Lock")
       except UnknownKeyName:
         locked = False
-      toggle.action_item.set_enabled(not locked)
+      if needs_restart and not locked:
+        toggle.action_item.set_enabled(lambda: not ui_state.engaged)
+      else:
+        toggle.action_item.set_enabled(not locked)
 
       # Make description callable for live translation
       additional_desc = ""
       if needs_restart and not locked:
         additional_desc = tr("Changing this setting will restart openpilot if the car is powered on.")
       toggle.set_description(lambda og_desc=toggle.description, add_desc=additional_desc: tr(og_desc) + (" " + tr(add_desc) if add_desc else ""))
-
-      # track for engaged state updates
-      if locked:
-        self._locked_toggles.add(param)
 
       self._toggles[param] = toggle
 
@@ -198,11 +196,6 @@ class TogglesLayout(Widget):
       if personality != ui_state.personality and ui_state.started:
         self._long_personality_setting.action_item.set_selected_button(personality)
       ui_state.personality = personality
-
-      # the needs_restart loop in _update_toggles only keys off ui_state.engaged, so AOL's lock is re-asserted here
-      if "AlwaysOnLateral" not in self._locked_toggles:
-        aol = ui_state.started and ui_state.sm["selfdriveState"].alwaysOnLateral
-        self._toggles["AlwaysOnLateral"].action_item.set_enabled(not (ui_state.engaged or aol))
 
   def show_event(self):
     super().show_event()
@@ -236,14 +229,6 @@ class TogglesLayout(Widget):
     # refresh toggles from params to mirror external changes
     for param in self._toggle_defs:
       self._toggles[param].action_item.set_state(self._params.get_bool(param))
-
-    # these toggles need restart, block while engaged.
-    # Known, accepted race: this transiently re-enables AlwaysOnLateral while AOL is active but openpilot
-    # is not engaged. _update_state re-asserts that lock on the next selfdriveState tick, and the param is
-    # only re-read at Car.__init__, so a tap inside the window cannot change live steering.
-    for toggle_def in self._toggle_defs:
-      if self._toggle_defs[toggle_def][3] and toggle_def not in self._locked_toggles:
-        self._toggles[toggle_def].action_item.set_enabled(not ui_state.engaged)
 
   def _render(self, rect):
     self._scroller.render(rect)
