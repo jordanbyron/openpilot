@@ -101,7 +101,7 @@ void test_heartbeat_engagement() {
   for (bool enabled : {false, true}) {
     for (bool lateral : {false, true}) {
       state.setEnabled(enabled);
-      state.setAlwaysOnLateral(lateral);
+      state.setLateralRequested(lateral);
       auto heartbeat = PandaHeartbeat::from_state(state.asReader());
       CHECK(heartbeat.enabled == enabled);
       CHECK(heartbeat.lateral == lateral);

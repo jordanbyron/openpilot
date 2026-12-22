@@ -51,7 +51,7 @@ struct PandaHeartbeat {
   bool engaged() const { return enabled || lateral; }
 
   static PandaHeartbeat from_state(cereal::SelfdriveState::Reader state) {
-    return {state.getEnabled(), state.getAlwaysOnLateral()};
+    return {state.getEnabled(), state.getLateralRequested()};
   }
 };
 

@@ -131,6 +131,7 @@ class SelfdriveD:
     self.not_running_prev = None
     self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.panda_ready = False
+    self.panda_lateral_allowed = False
     self.aol_gate = AlwaysOnLateralGate()
     self.recalibrating_seen = False
     self.startup_cruise_checked = False
@@ -177,7 +178,8 @@ class SelfdriveD:
     # state with matching settings is not a configuration mismatch.
     current = self.sm.alive['pandaStates'] and self.sm.valid['pandaStates']
     self.panda_ready = bool(configs) and len(states) >= len(configs) and current and not (mismatch or invalid_rx)
-    lost_lateral_safety = self.state_machine.always_on_lateral and not self.panda_ready
+    self.panda_lateral_allowed = self.panda_ready and states[0].aolAllowed
+    lost_lateral_safety = self.state_machine.always_on_lateral and not self.panda_lateral_allowed
     if (mismatch and self.sm.frame * DT_CTRL > 10.) or invalid_rx or self.mismatch_counter >= 200 or lost_lateral_safety:
       self.events.add(EventName.controlsMismatch)
 
@@ -561,6 +563,7 @@ class SelfdriveD:
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
     ss.personality = self.personality
     ss.alwaysOnLateral = self.state_machine.always_on_lateral
+    ss.lateralRequested = self.state_machine.lateral_requested
 
     ss.alertText1 = self.AM.current_alert.alert_text_1
     ss.alertText2 = self.AM.current_alert.alert_text_2
@@ -596,7 +599,9 @@ class SelfdriveD:
           self.events.add(EventName.steerTempUnavailable)
         request_lateral = self.panda_ready and self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc,
                                                                    self.always_on_lateral_pause_speed)
-      self.enabled, self.active = self.state_machine.update(self.events, request_lateral)
+      lateral_active = self.sm.alive['carControl'] and self.sm.valid['carControl'] and self.sm['carControl'].latActive
+      self.enabled, self.active = self.state_machine.update(self.events, request_lateral, lateral_active=lateral_active,
+                                                           lateral_allowed=self.panda_lateral_allowed)
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)

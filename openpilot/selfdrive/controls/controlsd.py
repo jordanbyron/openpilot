@@ -95,11 +95,13 @@ class Controls:
     ss = self.sm['selfdriveState']
 
     CC = car.CarControl.new_message()
-    CC.enabled = ss.enabled
+    # The poll can time out while carState and modelV2 continue to arrive.
+    supervised = self.sm.alive['selfdriveState'] and self.sm.valid['selfdriveState']
+    CC.enabled = supervised and ss.enabled
 
     # Check which actuators can be enabled
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
-    CC.latActive = (ss.active or ss.alwaysOnLateral) and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
+    CC.latActive = supervised and (ss.active or ss.alwaysOnLateral) and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    (not standstill or self.CP.steerAtStandstill)
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
 

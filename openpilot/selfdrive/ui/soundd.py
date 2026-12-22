@@ -11,6 +11,7 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
 
+from openpilot.selfdrive.ui.lib.selfdrive_watchdog import SelfdriveWatchdog
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
@@ -20,7 +21,6 @@ MAX_VOLUME = 1.0
 MIN_VOLUME = 0.1
 ALERT_RAMP_TIME = 4 # seconds to ramp critical alerts to max volume
 ALERT_MAX_TIME = 8 # seconds before critical alerts switch to the max sound
-SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
 FILTER_DT = 1. / (micd.SAMPLE_RATE / micd.FFT_SAMPLES)
 
 AMBIENT_DB = 22 # DB where MIN_VOLUME is applied
@@ -63,16 +63,6 @@ critical_max_sounds = {
   AudibleAlert.warningImmediateUser: DM_CRITICAL_MAX,
 }
 
-def check_selfdrive_timeout_alert(sm):
-  ss_missing = time.monotonic() - sm.recv_time['selfdriveState']
-
-  if ss_missing > SELFDRIVE_STATE_TIMEOUT:
-    if sm['selfdriveState'].enabled and (ss_missing - SELFDRIVE_STATE_TIMEOUT) < 10:
-      return True
-
-  return False
-
-
 class Soundd:
   def __init__(self):
     self.load_sounds()
@@ -85,7 +75,7 @@ class Soundd:
     self.ramp_start_volume = MIN_VOLUME
     self.ramp_start_time = 0.
 
-    self.selfdrive_timeout_alert = False
+    self.selfdrive_watchdog = SelfdriveWatchdog()
     self.pending_stop = False
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
@@ -157,15 +147,13 @@ class Soundd:
       self.current_sound_frame = 0
 
   def get_audible_alert(self, sm):
-    if sm.updated['selfdriveState']:
-      new_alert = sm['selfdriveState'].alertSound.raw
-      self.update_alert(new_alert)
-    elif check_selfdrive_timeout_alert(sm):
+    self.selfdrive_watchdog.update(sm)
+    if self.selfdrive_watchdog.takeover:
       self.update_alert(AudibleAlert.warningImmediateSystem)
-      self.selfdrive_timeout_alert = True
-    elif self.selfdrive_timeout_alert:
+    elif self.selfdrive_watchdog.lost_since is not None:
       self.update_alert(AudibleAlert.none)
-      self.selfdrive_timeout_alert = False
+    elif sm.updated['selfdriveState']:
+      self.update_alert(sm['selfdriveState'].alertSound.raw)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME

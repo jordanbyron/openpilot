@@ -10,6 +10,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.lib.prime_state import PrimeState
+from openpilot.selfdrive.ui.lib.selfdrive_watchdog import SelfdriveWatchdog
 from openpilot.selfdrive.ui.lib.notifications import Notifications
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.hardware import HARDWARE, PC
@@ -79,6 +80,7 @@ class UIState:
       ]
     )
 
+    self.selfdrive_watchdog = SelfdriveWatchdog()
     self.prime_state = PrimeState()
     self.notifications = Notifications()
 
@@ -157,6 +159,7 @@ class UIState:
       self._params_thread.start()
 
     self.sm.update(0)
+    self.selfdrive_watchdog.update(self.sm)
     self._update_state()
     self._update_status()
     self._update_chestnut_state()

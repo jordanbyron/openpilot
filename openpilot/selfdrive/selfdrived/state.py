@@ -14,14 +14,19 @@ class StateMachine:
     self.state = State.disabled
     self.soft_disable_timer = 0
     self.always_on_lateral = False
+    self.lateral_requested = False
 
-  def update(self, events: Events, always_on_lateral: bool = False):
+  def update(self, events: Events, always_on_lateral: bool = False, *, lateral_active: bool = False, lateral_allowed: bool = False):
     was_soft_disabling = self.state == State.softDisabling or (self.always_on_lateral and self.soft_disable_timer > 0)
     # decrement the soft disable timer at every step, as it's reset on
     # entrance in SOFT_DISABLING state
     self.soft_disable_timer = max(0, self.soft_disable_timer - 1)
 
     self.current_alert_types = [ET.PERMANENT]
+    # Lockout blocks entry, including resuming after a pause. Preserve assistance
+    # already in use while the driver responds to the monitoring alerts.
+    if log.OnroadEvent.EventName.tooDistracted in events.names:
+      always_on_lateral &= self.always_on_lateral and lateral_active
     lost_lateral = self.always_on_lateral and not always_on_lateral
 
     # ENABLED, SOFT DISABLING, PRE ENABLING, OVERRIDING
@@ -114,7 +119,10 @@ class StateMachine:
       else:
         self.soft_disable_timer = 0
 
-    self.always_on_lateral = always_on_lateral
+    # Request the heartbeat before starting the torque ramp. Only a subsequent
+    # panda health packet can confirm that RX and heartbeat checks passed.
+    self.lateral_requested = always_on_lateral
+    self.always_on_lateral = always_on_lateral and lateral_allowed
     if active or self.always_on_lateral:
       self.current_alert_types.append(ET.WARNING)
     return enabled, active

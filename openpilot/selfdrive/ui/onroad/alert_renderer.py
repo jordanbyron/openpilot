@@ -28,9 +28,6 @@ ALERT_HEIGHTS = {
   AlertSize.mid: 420,
 }
 
-SELFDRIVE_STATE_TIMEOUT = 5  # Seconds
-SELFDRIVE_UNRESPONSIVE_TIMEOUT = 10  # Seconds
-
 # Constants
 ALERT_COLORS = {
   AlertStatus.normal: rl.Color(0x15, 0x15, 0x15, 0xF1),      # #151515 with alpha 0xF1
@@ -76,29 +73,21 @@ def get_alert(sm: messaging.SubMaster) -> Alert | None:
   """Generate the current alert based on selfdrive state."""
   ss = sm['selfdriveState']
 
-  # Check if selfdriveState messages have stopped arriving
-  if not sm.updated['selfdriveState']:
-    time_since_onroad = time.monotonic() - ui_state.started_time
-
-    # 1. Never received selfdriveState since going onroad
-    waiting_for_startup = not ui_state.received_since_started('selfdriveState')
-    if waiting_for_startup and time_since_onroad > 10:
+  # Mici and tici use the same loss-of-supervision policy as soundd.
+  if not ui_state.received_since_started('selfdriveState'):
+    if time.monotonic() - ui_state.started_time > 10:
       return ALERT_STARTUP_PENDING
-
-    # 2. Lost communication with selfdriveState after receiving it
-    if COMMA_HARDWARE and not waiting_for_startup:
-      ss_missing = time.monotonic() - sm.recv_time['selfdriveState']
-      if ss_missing > SELFDRIVE_STATE_TIMEOUT:
-        if ss.enabled and (ss_missing - SELFDRIVE_STATE_TIMEOUT) < SELFDRIVE_UNRESPONSIVE_TIMEOUT:
-          return ALERT_CRITICAL_TIMEOUT
-        return ALERT_CRITICAL_REBOOT
+    return None
+  if COMMA_HARDWARE:
+    if ui_state.selfdrive_watchdog.takeover:
+      return ALERT_CRITICAL_TIMEOUT
+    if ui_state.selfdrive_watchdog.reboot:
+      return ALERT_CRITICAL_REBOOT
+  if not sm.valid['selfdriveState']:
+    return None
 
   # No alert if size is none
   if ss.alertSize == 0:
-    return None
-
-  # Don't get old alert
-  if not ui_state.received_since_started('selfdriveState'):
     return None
 
   # Return current alert
