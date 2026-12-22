@@ -22,7 +22,7 @@ monitoring during AOL.
 Keep the working xt checkout, its stock Git LFS objects, a settings backup and a
 verified recovery image for AGNOS 20.1. Rehearse the switch and recovery on a bench
 before replacing an installation. The target needs AGNOS 20.8. The old updater can
-leave pointer files in place of the models and updater. Stage a separate checkout
+leave pointer files in place of the models and updater. Use only a separately staged checkout
 with network access and enough disk for both versions.
 
 ```bash
@@ -42,7 +42,9 @@ Compare HEAD to the reviewed PR revision. Stop if any submodule has a leading
 checks the size and SHA-256 of each regular file represented by an indexed pointer
 (245 in this revision). On AGNOS, Git checkouts run `tools/lfs.sh ensure` before
 OS initialization. It can hydrate intact pointers despite the legacy exclusion.
-If verification fails, startup stops. Preserve local edits and restage a clean copy.
+Network recovery tries one missing object before queuing the rest. A failed
+recovery stops startup before the UI and prints a diagnostic to the terminal.
+Preserve local edits and restage a clean copy.
 
 Use the verified tree with the device's normal installation and boot process on
 the bench. Confirm the OS version, matching panda firmware, successful modeld
@@ -156,8 +158,9 @@ Steering feedback follows `carControl.latActive`. The restart locks and relay sh
 treat AOL as engaged. Heartbeat request `0xf3` carries ordinary engagement in parameter 1
 and `lateralRequested` in parameter 2. Either arms the backup siren. Each permission
 expires independently after three missed positive checks in both safety copies.
-Vehicle traffic alone cannot renew the lateral request. AOL waits for panda's
-`aolAllowed` confirmation before steering. Older firmware lacks that confirmation.
+Vehicle traffic alone cannot renew the lateral request. On each new request AOL waits for two
+distinct panda health samples, since the first can predate the heartbeat.
+The second must confirm `aolAllowed` before steering. Older firmware lacks that confirmation.
 
 Missing or invalid supervisor state stops host commands and triggers a takeover
 warning if the last valid state was engaged or steering with AOL. Driver monitoring

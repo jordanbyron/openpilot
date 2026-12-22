@@ -399,6 +399,10 @@ def pull(exclude=None):
     exclude = git("config", "--get", "lfs.fetchexclude", check=False).decode().strip()
   if exclude:
     found = {obj: kept for obj, paths in found.items() if (kept := [path for path in paths if not excluded(path, exclude)])}
+  materialize(found)
+
+
+def materialize(found):
   parallel(download_one, found)
   materialized = []
   for (oid, size), paths in found.items():
@@ -423,9 +427,17 @@ def verify_checkout(repair=False):
   found = pointers_for_index()
   if not found:
     sys.exit("No indexed LFS pointers found")
-  if repair and any(safe_path(name) and is_pointer(ROOT / name, obj) for obj, paths in found.items() for name in paths):
-    # The legacy xt updater may have switched trees without running the target LFS client.
-    pull(exclude="")
+  if repair:
+    pending = {obj: paths for obj, paths in found.items() if any(safe_path(name) and is_pointer(ROOT / name, obj) for name in paths)}
+    if pending:
+      # Test connectivity with the smallest missing object before queuing retries
+      # for an entire offline checkout. A cached recovery never needs the network.
+      missing = [(size, oid) for oid, size in pending if not valid(object_path(oid), size)]
+      if missing:
+        size, oid = min(missing)
+        download_one(oid, size)
+      install()
+      materialize(pending)
 
   failures = []
   for (oid, size), paths in found.items():
