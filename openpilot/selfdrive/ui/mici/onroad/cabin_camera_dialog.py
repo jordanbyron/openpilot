@@ -280,7 +280,7 @@ class BaseCabinCameraDialog(Widget):
     if self._pm is None:
       return
 
-    msg = messaging.new_message('selfdriveState')
+    msg = messaging.new_message('selfdriveState', valid=True)
     if dm_state is not None:
       msg.selfdriveState.alertSound = ALERT_SOUNDS.get(dm_state.alertLevel.raw, AudibleAlert.none)
     self._pm.send('selfdriveState', msg)

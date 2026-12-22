@@ -1,5 +1,5 @@
 import os
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.common.parameterized import parameterized
@@ -10,6 +10,20 @@ AudibleAlert = log.SelfdriveState.AudibleAlert
 
 
 class TestSoundd(OpenpilotTestCase):
+  def test_driver_preview_sound(self):
+    with patch.dict(os.environ, SCALE="1"):
+      from openpilot.selfdrive.ui.mici.onroad.cabin_camera_dialog import BaseCabinCameraDialog
+    dialog = Mock(spec=BaseCabinCameraDialog)
+    dialog._pm = Mock()
+    sm = messaging.SubMaster(['selfdriveState'])
+    sound = Soundd()
+    dm = log.DriverMonitoringState.new_message(alertLevel="two")
+    for i, (state, expected) in enumerate(((dm, AudibleAlert.promptDistracted), (None, AudibleAlert.none))):
+      BaseCabinCameraDialog._publish_alert_sound(dialog, state)
+      sm.update_msgs(1. + i, [dialog._pm.send.call_args.args[1]])
+      sound.get_audible_alert(sm)
+      assert sound.current_alert == expected
+
   @parameterized.expand([(enabled, lateral, invalid) for enabled in (False, True) for lateral in (False, True) for invalid in (False, True)])
   def test_supervision_loss_and_recovery(self, enabled, lateral, invalid):
     with patch.dict(os.environ, SCALE="1"):
