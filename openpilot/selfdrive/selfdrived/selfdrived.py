@@ -132,6 +132,8 @@ class SelfdriveD:
     self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.panda_ready = False
     self.panda_lateral_allowed = False
+    self.lateral_request_time = 0
+    self.first_lateral_health = 0
     self.aol_gate = AlwaysOnLateralGate()
     self.recalibrating_seen = False
     self.startup_cruise_checked = False
@@ -178,7 +180,13 @@ class SelfdriveD:
     # state with matching settings is not a configuration mismatch.
     current = self.sm.alive['pandaStates'] and self.sm.valid['pandaStates']
     self.panda_ready = bool(configs) and len(states) >= len(configs) and current and not (mismatch or invalid_rx)
-    self.panda_lateral_allowed = self.panda_ready and states[0].aolAllowed
+    # pandad reads health before sending its heartbeat. The first report after
+    # a request can still carry permission from before a pause. Wait for the
+    # next report to arm, but always act on a revocation immediately.
+    health_time = self.sm.logMonoTime['pandaStates']
+    if self.lateral_request_time and health_time > self.lateral_request_time and not self.first_lateral_health:
+      self.first_lateral_health = health_time
+    self.panda_lateral_allowed = self.panda_ready and states[0].aolAllowed and 0 < self.first_lateral_health < health_time
     lost_lateral_safety = self.state_machine.always_on_lateral and not self.panda_lateral_allowed
     if (mismatch and self.sm.frame * DT_CTRL > 10.) or invalid_rx or self.mismatch_counter >= 200 or lost_lateral_safety:
       self.events.add(EventName.controlsMismatch)
@@ -564,6 +572,10 @@ class SelfdriveD:
     ss.personality = self.personality
     ss.alwaysOnLateral = self.state_machine.always_on_lateral
     ss.lateralRequested = self.state_machine.lateral_requested
+    if ss.lateralRequested:
+      self.lateral_request_time = self.lateral_request_time or ss_msg.logMonoTime
+    else:
+      self.lateral_request_time = self.first_lateral_health = 0
 
     ss.alertText1 = self.AM.current_alert.alert_text_1
     ss.alertText2 = self.AM.current_alert.alert_text_2

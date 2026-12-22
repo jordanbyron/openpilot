@@ -125,9 +125,42 @@ class TestLateralSafety(OpenpilotTestCase):
     self.sample.start()
     self.addCleanup(self.sample.stop)
 
-  def test_panda_revokes_permission_during_steering(self):
+  def arm(self):
     sd = self.sd
     sd.step()
+    assert not sd.state_machine.always_on_lateral
+    for _ in range(2):
+      sd.sm.logMonoTime["pandaStates"] = max(sd.sm.logMonoTime["pandaStates"], sd.lateral_request_time) + 1
+      sd.step()
+
+  def test_pause_cannot_reuse_old_permission(self):
+    sd = self.sd
+    self.arm()
+    assert sd.state_machine.always_on_lateral
+    sd.always_on_lateral_pause_speed = 10.
+    self.cs.brakePressed = True
+    self.cs.vEgo = 5.
+    sd.step()
+    assert not sd.state_machine.lateral_requested
+    self.cs.brakePressed = False
+    sd.step()
+    assert not sd.state_machine.always_on_lateral
+    sd.sm.logMonoTime["pandaStates"] = sd.lateral_request_time + 1
+    sd.step()
+    assert not sd.state_machine.always_on_lateral
+    sd.sm["pandaStates"][0].aolAllowed = False
+    sd.sm.logMonoTime["pandaStates"] += 1
+    sd.step()
+    assert not sd.state_machine.always_on_lateral
+    assert EventName.controlsMismatch not in sd.events.names
+    sd.sm["pandaStates"][0].aolAllowed = True
+    sd.sm.logMonoTime["pandaStates"] += 1
+    sd.step()
+    assert sd.state_machine.always_on_lateral
+
+  def test_panda_revokes_permission_during_steering(self):
+    sd = self.sd
+    self.arm()
     assert sd.state_machine.always_on_lateral
     sd.sm['pandaStates'][0].aolAllowed = False
     sd.step()
@@ -144,7 +177,7 @@ class TestLateralSafety(OpenpilotTestCase):
     sd.step()
     assert not sd.state_machine.lateral_requested
     setattr(dm, field, False)
-    sd.step()
+    self.arm()
     assert sd.state_machine.always_on_lateral
     sd.sm.data['carControl'] = car.CarControl.new_message(latActive=True)
     setattr(dm, field, True)
@@ -163,7 +196,10 @@ class TestLateralSafety(OpenpilotTestCase):
     def step(*, missing=False, **changes):
       values = {"safetyModel": "subaru", "aolAllowed": True, "safetyParam": 0, "alternativeExperience": sd.CP.alternativeExperience}
       sd.sm.data["pandaStates"] = [] if missing else [log.PandaState.new_message(**(values | changes))]
-      sd.step()
+      if not changes and not missing and sd.sm.alive["pandaStates"]:
+        self.arm()
+      else:
+        sd.step()
       return sd.state_machine.always_on_lateral
 
     assert not step(aolAllowed=False)
@@ -190,7 +226,7 @@ class TestLateralSafety(OpenpilotTestCase):
     self.cs.cruiseState.enabled = cruise
     sd.enabled = sd.active = cruise
     sd.state_machine.state = State.enabled if cruise else State.disabled
-    sd.step()
+    self.arm()
     assert sd.state_machine.always_on_lateral
     sd.sm.freq_ok["pandaStates"] = False
     sd.step()
@@ -209,7 +245,7 @@ class TestLateralSafety(OpenpilotTestCase):
 
   def test_frequency_check_respects_model_settling(self):
     sd = self.sd
-    sd.step()
+    self.arm()
     sd.big_model_ready_t = float("inf")
     sd.sm.freq_ok["pandaStates"] = False
     sd.step()
@@ -220,7 +256,7 @@ class TestLateralSafety(OpenpilotTestCase):
   @parameterized.expand(["alive", "valid"])
   def test_model_loss_during_settling(self, check):
     sd = self.sd
-    sd.step()
+    self.arm()
     assert sd.state_machine.always_on_lateral
     sd.big_model_ready_t = float("inf")
     getattr(sd.sm, check)["modelV2"] = False
@@ -230,7 +266,7 @@ class TestLateralSafety(OpenpilotTestCase):
 
   def test_steering_fault_stops_and_alerts_even_after_override(self):
     sd = self.sd
-    sd.step()
+    self.arm()
     assert sd.state_machine.always_on_lateral
     self.cs.steeringPressed = self.cs.steerFaultTemporary = True
     sd.step()
