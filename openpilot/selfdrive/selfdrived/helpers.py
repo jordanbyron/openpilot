@@ -8,10 +8,10 @@ from openpilot.selfdrive.locationd.helpers import Pose
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
 from opendbc.car.lateral import ISO_LATERAL_ACCEL
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
-from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS
+from openpilot.selfdrive.selfdrived.events import Events
 
 MIN_EXCESSIVE_ACTUATION_COUNT = int(0.25 / DT_CTRL)
-MIN_LATERAL_ENGAGE_BUFFER = int(1 / DT_CTRL)
+MIN_ENGAGE_BUFFER = int(1 / DT_CTRL)
 
 GearShifter = car.CarState.GearShifter
 NON_DRIVING_GEARS = (GearShifter.unknown, GearShifter.park, GearShifter.neutral, GearShifter.reverse)
@@ -26,24 +26,30 @@ class ExcessiveActuationType(StrEnum):
 class ExcessiveActuationCheck:
   def __init__(self):
     self._excessive_counter = 0
-    self._engaged_counter = 0
+    self._long_engaged_counter = 0
+    self._lat_engaged_counter = 0
 
   def update(self, sm: messaging.SubMaster, CS: car.CarState, calibrated_pose: Pose) -> ExcessiveActuationType | None:
     # CS.aEgo can be noisy to bumps in the road, transitioning from standstill, losing traction, etc.
     # longitudinal
     accel_calibrated = calibrated_pose.acceleration.x
-    excessive_long_actuation = sm['carControl'].longActive and (accel_calibrated > ACCEL_MAX * 2 or accel_calibrated < ACCEL_MIN * 2)
+    self._long_engaged_counter = self._long_engaged_counter + 1 if sm['carControl'].longActive else 0
+    excessive_long_actuation = self._long_engaged_counter > MIN_ENGAGE_BUFFER and (accel_calibrated > ACCEL_MAX * 2 or accel_calibrated < ACCEL_MIN * 2)
 
     # lateral
     yaw_rate = calibrated_pose.angular_velocity.yaw
     roll = sm['vehicleParameters'].roll
     roll_compensated_lateral_accel = (CS.vEgo * yaw_rate) - (math.sin(roll) * ACCELERATION_DUE_TO_GRAVITY)
 
+    # A loose mount can give a false yaw rate, so the steering angle must agree. Both need a valid paramsd roll and angle offset
+    steering_lateral_accel = (CS.vEgo ** 2 * sm['controlsState'].curvature) - (math.sin(roll) * ACCELERATION_DUE_TO_GRAVITY)
+    steering_agrees = roll_compensated_lateral_accel * steering_lateral_accel > 0 and abs(steering_lateral_accel) > ISO_LATERAL_ACCEL
+
     # Prevent false positives after overriding
     excessive_lat_actuation = False
-    self._engaged_counter = self._engaged_counter + 1 if sm['carControl'].latActive and not CS.steeringPressed else 0
-    if self._engaged_counter > MIN_LATERAL_ENGAGE_BUFFER:
-      if abs(roll_compensated_lateral_accel) > ISO_LATERAL_ACCEL * 2:
+    self._lat_engaged_counter = self._lat_engaged_counter + 1 if sm['carControl'].latActive and not CS.steeringPressed and sm['vehicleParameters'].valid else 0
+    if self._lat_engaged_counter > MIN_ENGAGE_BUFFER:
+      if abs(roll_compensated_lateral_accel) > ISO_LATERAL_ACCEL * 2 and steering_agrees:
         excessive_lat_actuation = True
 
     # deviceMotion acceleration can be noisy due to bad mounting or aliased deviceMotion measurements
@@ -63,20 +69,20 @@ class ExcessiveActuationCheck:
 class AlwaysOnLateralGate:
   """Always On Lateral arming, mirroring FrogPilot's frogpilot_card gating: cruise main on, a driving gear,
   any calibration progress, no immediate-disable event (speedTooLow excepted), and not braking below the
-  pause speed unless stopped. Steer faults are handled downstream in controlsd's latActive, as in FrogPilot."""
+  pause speed unless stopped. The state machine owns the takeover countdown."""
 
   @staticmethod
   def update(CS: car.CarState, events: Events, cal_perc: int, pause_speed: float) -> bool:
     if not (CS.canValid and CS.cruiseState.available):
       return False
 
-    if CS.gearShifter in NON_DRIVING_GEARS:
+    if CS.steerFaultTemporary or CS.steerFaultPermanent or CS.gearShifter in NON_DRIVING_GEARS:
       return False
 
     if cal_perc < 1:
       return False
 
-    if any(ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) and e != EventName.speedTooLow for e in events.names):
+    if events.disables_always_on_lateral():
       return False
 
     if CS.brakePressed and CS.vEgo < pause_speed and not CS.standstill:

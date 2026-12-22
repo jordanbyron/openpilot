@@ -102,6 +102,9 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+    self.chestnut_active = self.params.get("ChestnutActive")
+    openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
     self.always_on_lateral_available = bool(self.CP.alternativeExperience & ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
     self.always_on_lateral_pause_speed = self.params.get("AlwaysOnLateralPauseSpeed", return_default=True)
 
@@ -126,10 +129,14 @@ class SelfdriveD:
     self.events_prev = []
     self.logged_comm_issue = None
     self.not_running_prev = None
-    self.personality = self.params.get("LongitudinalPersonality", return_default=True)
-    self.always_on_lateral = False
+    self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
+    self.panda_ready = False
+    self.panda_lateral_allowed = False
+    self.lateral_request_time = 0
+    self.first_lateral_health = 0
     self.aol_gate = AlwaysOnLateralGate()
     self.recalibrating_seen = False
+    self.startup_cruise_checked = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
@@ -146,11 +153,43 @@ class SelfdriveD:
     elif self.CP.secOcRequired and not self.CP.secOcKeyAvailable:
       self.startup_event = EventName.startupNoSecOcKey
 
-    if not car_recognized:
+    set_offroad_alert("Offroad_CarUnrecognized", not car_recognized)
+    if not car_recognized and openpilot_enabled:
       self.events.add(EventName.carUnrecognized, static=True)
-      set_offroad_alert("Offroad_CarUnrecognized", True)
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
+
+  def update_panda_events(self):
+    """Check safety configuration before steering, even during pandad's startup grace period."""
+    states = self.sm['pandaStates']
+    configs = self.CP.safetyConfigs
+    mismatch = False
+    for i, panda in enumerate(states):
+      if i < len(configs):
+        mismatch |= (panda.safetyModel != configs[i].safetyModel or panda.safetyParam != configs[i].safetyParam or
+                     panda.alternativeExperience != self.CP.alternativeExperience)
+      else:
+        mismatch |= panda.safetyModel not in IGNORED_SAFETY_MODES
+
+      if log.PandaState.FaultType.relayMalfunction in panda.faults:
+        self.events.add(EventName.relayMalfunction)
+
+    # ControlsReady starts configuration. AOL must wait for the matching state before ramping torque.
+    invalid_rx = any(ps.safetyRxChecksInvalid for ps in states)
+    # Average frequency is handled by commIssueAvgFreq. A slow but live, valid
+    # state with matching settings is not a configuration mismatch.
+    current = self.sm.alive['pandaStates'] and self.sm.valid['pandaStates']
+    self.panda_ready = bool(configs) and len(states) >= len(configs) and current and not (mismatch or invalid_rx)
+    # pandad reads health before sending its heartbeat. The first report after
+    # a request can still carry permission from before a pause. Wait for the
+    # next report to arm, but always act on a revocation immediately.
+    health_time = self.sm.logMonoTime['pandaStates']
+    if self.lateral_request_time and health_time > self.lateral_request_time and not self.first_lateral_health:
+      self.first_lateral_health = health_time
+    self.panda_lateral_allowed = self.panda_ready and states[0].aolAllowed and 0 < self.first_lateral_health < health_time
+    lost_lateral_safety = self.state_machine.always_on_lateral and not self.panda_lateral_allowed
+    if (mismatch and self.sm.frame * DT_CTRL > 10.) or invalid_rx or self.mismatch_counter >= 200 or lost_lateral_safety:
+      self.events.add(EventName.controlsMismatch)
 
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
@@ -161,14 +200,14 @@ class SelfdriveD:
       self.events.add(EventName.joystickDebug)
       self.startup_event = None
 
-    loading = self.params.get_bool("ChestnutLoading")
+    loading = self.chestnut_loading
     if self.big_model_loading and not loading:
       self.big_model_ready_t = time.monotonic()
     self.big_model_loading = loading
     if self.big_model_loading:
       self.events.add(EventName.bigModelLoading)
 
-    big_active = self.params.get("ChestnutActive")
+    big_active = self.chestnut_active
     chestnut_present = self.sm['deviceState'].chestnutPresent
     model_unavailable = big_active is True and self.sm.seen['modelV2'] and not self.sm.alive['modelV2']
     big_failed = big_active is False or model_unavailable or (self.big_model_active and not chestnut_present)
@@ -228,6 +267,9 @@ class SelfdriveD:
       if self.sm['driverMonitoringState'].lockout or self.sm['driverMonitoringState'].alwaysOnLockout:
         self.events.add(EventName.tooDistracted)
       # Alerts
+      if self.sm.updated['driverMonitoringState'] and self.sm['driverMonitoringState'].visionPolicyState.alwaysOnSleep.warning and \
+         self.sm['driverMonitoringState'].alertLevel == AlertLevel.none:
+        self.events.add(EventName.sleepWarning)
       vision_dm = self.sm['driverMonitoringState'].activePolicy == MonitoringPolicy.vision
       if self.sm['driverMonitoringState'].alertLevel == AlertLevel.one:
         self.events.add(EventName.driverDistracted1 if vision_dm else EventName.driverUnresponsive1)
@@ -256,6 +298,12 @@ class SelfdriveD:
         (CS.brakePressed and (not self.CS_prev.brakePressed or not CS.standstill)) or \
         (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
+
+      # Audible alert when stock cruise was already on at startup, since openpilot will cancel it
+      if not self.startup_cruise_checked:
+        self.startup_cruise_checked = True
+        if CS.cruiseState.enabled and not self.events.contains(ET.ENABLE) and not REPLAY:
+          self.events.add(EventName.startupCruiseCanceled)
 
     # Create events for temperature, disk space, and memory
     if self.sm['deviceState'].thermalStatus >= ThermalStatus.overheated:
@@ -327,21 +375,7 @@ class SelfdriveD:
                                                     LaneChangeState.laneChangeFinishing):
       self.events.add(EventName.laneChange)
 
-    for i, pandaState in enumerate(self.sm['pandaStates']):
-      # All pandas must match the list of safetyConfigs, and if outside this list, must be silent or noOutput
-      if i < len(self.CP.safetyConfigs):
-        safety_mismatch = pandaState.safetyModel != self.CP.safetyConfigs[i].safetyModel or \
-                          pandaState.safetyParam != self.CP.safetyConfigs[i].safetyParam or \
-                          pandaState.alternativeExperience != self.CP.alternativeExperience
-      else:
-        safety_mismatch = pandaState.safetyModel not in IGNORED_SAFETY_MODES
-
-      # safety mismatch allows some time for pandad to set the safety mode and publish it back from panda
-      if (safety_mismatch and self.sm.frame*DT_CTRL > 10.) or pandaState.safetyRxChecksInvalid or self.mismatch_counter >= 200:
-        self.events.add(EventName.controlsMismatch)
-
-      if log.PandaState.FaultType.relayMalfunction in pandaState.faults:
-        self.events.add(EventName.relayMalfunction)
+    self.update_panda_events()
 
     # Handle HW and system malfunctions
     # Order is very intentional here. Be careful when modifying this.
@@ -536,7 +570,12 @@ class SelfdriveD:
     ss.state = self.state_machine.state
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
     ss.personality = self.personality
-    ss.alwaysOnLateral = self.always_on_lateral
+    ss.alwaysOnLateral = self.state_machine.always_on_lateral
+    ss.lateralRequested = self.state_machine.lateral_requested
+    if ss.lateralRequested:
+      self.lateral_request_time = self.lateral_request_time or ss_msg.logMonoTime
+    else:
+      self.lateral_request_time = self.first_lateral_health = 0
 
     ss.alertText1 = self.AM.current_alert.alert_text_1
     ss.alertText2 = self.AM.current_alert.alert_text_2
@@ -560,24 +599,38 @@ class SelfdriveD:
     CS = self.data_sample()
     self.update_events(CS)
 
-    self.always_on_lateral = self.always_on_lateral_available and self.initialized and not self.CP.passive and \
-                             self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc,
-                                                  self.always_on_lateral_pause_speed)
-
     if not self.CP.passive and self.initialized:
-      self.enabled, self.active = self.state_machine.update(self.events, self.always_on_lateral)
+      request_lateral = False
+      if self.always_on_lateral_available:
+        # A settling model can suppress generic comm alerts. Never use an old
+        # prediction for steering-only operation while the model is unavailable.
+        if not (self.sm.alive['modelV2'] and self.sm.valid['modelV2']) and EventName.commIssue not in self.events.names:
+          self.events.add(EventName.commIssue)
+        # CarEvents can suppress the normal fault alert after driver override.
+        if self.state_machine.always_on_lateral and not self.enabled and CS.steerFaultTemporary and EventName.steerTempUnavailable not in self.events.names:
+          self.events.add(EventName.steerTempUnavailable)
+        request_lateral = self.panda_ready and self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc,
+                                                                   self.always_on_lateral_pause_speed)
+      lateral_active = self.sm.alive['carControl'] and self.sm.valid['carControl'] and self.sm['carControl'].latActive
+      self.enabled, self.active = self.state_machine.update(self.events, request_lateral, lateral_active=lateral_active,
+                                                           lateral_allowed=self.panda_lateral_allowed)
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)
 
     self.CS_prev = CS
 
+  # file reads can block for 100+ ms when the disk is busy, so keep them off the 100 Hz loop
   def params_thread(self, evt):
     while not evt.is_set():
+      self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+      self.chestnut_active = self.params.get("ChestnutActive")
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+      personality = self.params.get("LongitudinalPersonality", return_default=True)
+      if personality != self._personality_param:
+        self.personality = self._personality_param = personality
       self.always_on_lateral_pause_speed = self.params.get("AlwaysOnLateralPauseSpeed", return_default=True)
       time.sleep(0.1)
 

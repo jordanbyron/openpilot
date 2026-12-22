@@ -20,9 +20,9 @@ DESCRIPTIONS = {
   ),
   "DisengageOnAccelerator": tr_noop("When enabled, pressing the accelerator pedal will disengage openpilot."),
   "LongitudinalPersonality": tr_noop(
-    "Standard is recommended. In aggressive mode, openpilot will follow lead cars closer and be more aggressive with the gas and brake. " +
-    "In relaxed mode openpilot will stay further away from lead cars. On supported cars, you can cycle through these settings with " +
-    "your steering wheel distance button."
+    "Standard is recommended. Aggressive follows closer, with firmer gas and braking. " +
+    "Relaxed follows at the same distance as Standard, with gentler acceleration. " +
+    "On supported cars, you can cycle through these personalities with your steering wheel distance button."
   ),
   "IsLdwEnabled": tr_noop(
     "Receive alerts to steer back into the lane when your vehicle drifts over a detected lane line " +
@@ -118,7 +118,7 @@ class TogglesLayout(Widget):
     }
 
     self._long_personality_setting = multiple_button_item(
-      lambda: tr("Following Distance"),
+      lambda: tr("Driving Personality"),
       lambda: tr(DESCRIPTIONS["LongitudinalPersonality"]),
       buttons=[lambda: tr("Aggressive"), lambda: tr("Standard"), lambda: tr("Relaxed")],
       button_width=255,
@@ -127,6 +127,7 @@ class TogglesLayout(Widget):
       icon="speed_limit.png"
     )
 
+    self._toggles: dict[str, ListItem] = {}
     is_metric = self._params.get_bool("IsMetric")
     if is_metric:
       pause_labels = [f"{round(mph * CV.MPH_TO_KPH)} km/h" for mph in AOL_PAUSE_SPEEDS_MPH[1:]]
@@ -143,7 +144,6 @@ class TogglesLayout(Widget):
       icon="chffr_wheel.png"
     )
 
-    self._toggles = {}
     self._initial_cruise_speed = ListItem(
       title=lambda: tr("Initial Max Speed"),
       description=lambda: tr("Max speed when engaging openpilot. If you are already driving faster, your current speed is used. " +
@@ -152,7 +152,6 @@ class TogglesLayout(Widget):
       icon="speed_limit.png",
     )
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
-    self._locked_toggles = set()
     for param, (title, desc, icon, needs_restart) in self._toggle_defs.items():
       toggle = toggle_item(
         title,
@@ -166,17 +165,16 @@ class TogglesLayout(Widget):
         locked = self._params.get_bool(param + "Lock")
       except UnknownKeyName:
         locked = False
-      toggle.action_item.set_enabled(not locked)
+      if needs_restart and not locked:
+        toggle.action_item.set_enabled(lambda: not ui_state.engaged)
+      else:
+        toggle.action_item.set_enabled(not locked)
 
       # Make description callable for live translation
       additional_desc = ""
       if needs_restart and not locked:
         additional_desc = tr("Changing this setting will restart openpilot if the car is powered on.")
       toggle.set_description(lambda og_desc=toggle.description, add_desc=additional_desc: tr(og_desc) + (" " + tr(add_desc) if add_desc else ""))
-
-      # track for engaged state updates
-      if locked:
-        self._locked_toggles.add(param)
 
       self._toggles[param] = toggle
 
@@ -198,11 +196,6 @@ class TogglesLayout(Widget):
       if personality != ui_state.personality and ui_state.started:
         self._long_personality_setting.action_item.set_selected_button(personality)
       ui_state.personality = personality
-
-      # the needs_restart loop in _update_toggles only keys off ui_state.engaged, so AOL's lock is re-asserted here
-      if "AlwaysOnLateral" not in self._locked_toggles:
-        aol = ui_state.started and ui_state.sm["selfdriveState"].alwaysOnLateral
-        self._toggles["AlwaysOnLateral"].action_item.set_enabled(not (ui_state.engaged or aol))
 
   def show_event(self):
     super().show_event()
@@ -236,14 +229,6 @@ class TogglesLayout(Widget):
     # refresh toggles from params to mirror external changes
     for param in self._toggle_defs:
       self._toggles[param].action_item.set_state(self._params.get_bool(param))
-
-    # these toggles need restart, block while engaged.
-    # Known, accepted race: this transiently re-enables AlwaysOnLateral while AOL is active but openpilot
-    # is not engaged. _update_state re-asserts that lock on the next selfdriveState tick, and the param is
-    # only re-read at Car.__init__, so a tap inside the window cannot change live steering.
-    for toggle_def in self._toggle_defs:
-      if self._toggle_defs[toggle_def][3] and toggle_def not in self._locked_toggles:
-        self._toggles[toggle_def].action_item.set_enabled(not ui_state.engaged)
 
   def _render(self, rect):
     self._scroller.render(rect)

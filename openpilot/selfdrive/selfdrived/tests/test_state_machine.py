@@ -95,6 +95,9 @@ class TestStateMachine(OpenpilotTestCase):
   def test_always_on_lateral_keeps_warning_alerts(self):
     self.state_machine.state = State.disabled
     assert self.state_machine.update(self.events, True) == (False, False)
+    assert self.state_machine.lateral_requested
+    assert not self.state_machine.always_on_lateral
+    assert self.state_machine.update(self.events, True, lateral_allowed=True) == (False, False)
     assert self.state_machine.state == State.disabled
     assert ET.WARNING in self.state_machine.current_alert_types
 

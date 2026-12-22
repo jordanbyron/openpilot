@@ -95,7 +95,23 @@ void PandaTest::test_can_recv(uint32_t rx_chunk_size) {
   }
 }
 
+void test_heartbeat_engagement() {
+  MessageBuilder msg;
+  auto state = msg.initEvent().initSelfdriveState();
+  for (bool enabled : {false, true}) {
+    for (bool lateral : {false, true}) {
+      state.setEnabled(enabled);
+      state.setLateralRequested(lateral);
+      auto heartbeat = PandaHeartbeat::from_state(state.asReader());
+      CHECK(heartbeat.enabled == enabled);
+      CHECK(heartbeat.lateral == lateral);
+      CHECK(heartbeat.engaged() == (enabled || lateral));
+    }
+  }
+}
+
 void test_can_protocol() {
+  test_heartbeat_engagement();
   for (auto hw_type : {cereal::PandaState::PandaType::DOS, cereal::PandaState::PandaType::RED_PANDA}) {
     for (int can_list_size : {1, 3, 5, 10, 30, 60, 100, 200}) {
       PandaTest send_test(can_list_size, hw_type);

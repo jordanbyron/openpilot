@@ -1,55 +1,63 @@
-# Fork changes — `crosstrek` branch
+# Crosstrek fork on stable openpilot v1.0
 
-Three optional features on top of openpilot 0.11.1, all **default OFF**. With every toggle off the
-device is byte-identical to stock: `safetyParam == 0`, `alternativeExperience == 0`, no new CAN
-traffic. Each is a user toggle in *Settings → Toggles*, read once per ignition cycle in
-`selfdrive/car/card.py` before `CarParams` is written, so panda and openpilot never disagree
-mid-drive.
+The release base is `8773a6b3` with opendbc `66b40028`. The port carries the three
+features from `xt` (`d33c1780`, opendbc `86ab3c2c`). EyeSight still controls speed
+and braking on the 2019 Crosstrek. Autospeed is unavailable.
 
-All three toggles, the Always-On Lateral pause-speed selector and the AOL onroad view are present in
-both UI trees: the comma 3/3X UI (`selfdrive/ui/`) and the comma 4 UI (`selfdrive/ui/mici/`). Both
-share one set of visibility predicates and unit conversions in
-`selfdrive/ui/layouts/settings/subaru.py` so they cannot drift apart.
+All three features default to **off**. Existing persistent preferences survive upgrades.
+Check them before testing. The switches live in Settings → Driving on comma four and
+Settings → Toggles on 3/3X. The switches take effect at car initialization. The AOL
+brake pause speed can change during a drive.
 
-Changes span two repos: `opendbc_repo` (car interface + panda safety) and this one. Panda firmware
-picks up the safety headers from `opendbc_repo` automatically; `panda/` itself is untouched.
+The paths below are relative to `openpilot/` for openpilot code and `opendbc_repo/`
+for car interfaces and safety checks. The panda firmware is based on the release pin
+`2ac5253d` with a separate steering-only heartbeat signal. Use all three pinned revisions together.
+The release runs the safety hooks on two copies of the state. Each copy holds its own
+AOL permission and Subaru configuration. Only the torque steering check uses AOL.
+The release's always-on sleep detection is independent of the fork's engaged driver
+monitoring during AOL.
 
-### On master (`crosstrek-fp-parity-master`)
+## Staging an upgrade from xt
 
-This branch is the `crosstrek-fp-parity` work replayed onto openpilot `master` (3f06ed3b), with
-opendbc rebased onto opendbc `master` (35f7e081) as a single commit. Master moved most of the tree
-under `openpilot/`, so the paths below that start with `selfdrive/`, `common/` or `cereal/` now
-live under `openpilot/`. What changed in the port:
+Keep the working xt checkout, its stock Git LFS objects, a settings backup and a
+verified recovery image for AGNOS 20.1. Rehearse the switch and recovery on a bench
+before replacing an installation. The target needs AGNOS 20.8. The old updater can
+leave pointer files in place of the models and updater. Use only a separately staged checkout
+with network access and enough disk for both versions.
 
-- `SelfdriveState.alwaysOnLateral` is `@14`. Master took `@13` for `alertSound`.
-- master renamed the "live" services: AOL reads `extrinsicsCalibration.calPerc`.
-- opendbc master removed Subaru openpilot longitudinal (opendbc#3689), so SNG no longer checks for
-  it. The SNG TX list and param read sit inside `ALLOW_DEBUG` so the RELEASE MISRA pass stays clean.
-- master's new curvature safety check is not AOL-gated. No AOL car uses it.
-- The fork tests use master's `OpenpilotTestCase` and `parameterized` instead of pytest.
-- On the comma 4, master added descriptions to toggles, so the fork's four toggles have them too.
+```bash
+set -e
+GIT_LFS_SKIP_SMUDGE=1 git clone --branch xt-v1 https://github.com/jordanbyron/openpilot.git openpilot-v1
+cd openpilot-v1
+git rev-parse HEAD
+git submodule sync --recursive
+git submodule update --init --recursive
+git submodule status --recursive
+./tools/lfs.sh pull --exclude=''
+./tools/lfs.sh verify
+```
 
-### Synced to master ff47f484 (2026-10-24, `xt-sync-master`)
+Compare HEAD to the reviewed PR revision. Stop if any submodule has a leading
+`-`, `+` or `U`. Expect panda `fa2218ce` and opendbc `5a440347`. Verification
+checks the size and SHA-256 of each regular file represented by an indexed pointer
+(245 in this revision). On AGNOS, Git checkouts run `tools/lfs.sh ensure` before
+OS initialization. It can hydrate intact pointers despite the legacy exclusion.
+Network recovery tries one missing object before queuing the rest. A failed
+recovery stops startup before the UI and prints a diagnostic to the terminal.
+Preserve local edits and restage a clean copy.
 
-A merge commit brings in comma `master` ff47f484 (67 commits past 3f06ed3b). opendbc is pinned to
-`crosstrek-fp-parity-master-sync`: the single fork commit rebased onto opendbc b3bd79a6, the pin
-master now uses. Nothing in the fork's behavior changed; what the sync touched:
+Use the verified tree with the device's normal installation and boot process on
+the bench. Confirm the OS version, matching panda firmware, successful modeld
+and dmonitoringmodeld startup and fresh model outputs. Check all three switches
+before connecting to a vehicle. Measure alert timing, torque cutoff, siren and
+relay behavior under supervisor loss and USB loss separately.
 
-- Both `toggles.py` conflicted: master removed Experimental mode (#39097), renamed the personality
-  row to "Following Distance" (#39100) and added "Initial Max Speed" (#39081). Master's version
-  wins, with the three fork toggles and the AOL pause row kept. AOL is still shown only on Subaru.
-- `SelfdriveState.alwaysOnLateral` stays `@14`. Master moved `experimentalMode @10` into the
-  deprecated group and took no new ordinal.
-- opendbc #3858/#3859 dropped `mass` and `steerRatioRear` from `CarParams`. The fork never set
-  either, so the Subaru interface and the integration test are unchanged.
-- #39091 makes modeld seed its previous desired curvature from `controlsState.curvature` whenever
-  `carControl.latActive` is false. AOL steering keeps `latActive` true, so it is unaffected while
-  steering; after an AOL pause (brake below the pause speed, non-driving gear, fault) the model's
-  path now restarts from the car's measured curvature instead of the stale commanded one.
-- #39127 removes the cruise planner delay when lowering the set speed and #39060 sets
-  `A_CRUISE_MIN` to -0.5; both are openpilot-longitudinal only, so stock-cruise Subarus see nothing.
-
----
+For rollback, power down and use the saved recovery image to restore AGNOS 20.1
+and the separate xt checkout at `d33c1780`. Restore its pinned submodules
+(including opendbc `86ab3c2c`), run `git lfs pull` and `git lfs fsck` with its
+stock filters and confirm its own panda firmware and both models load. Recheck
+preferences. A branch switch alone leaves OS and firmware recovery unresolved.
+Device installation and rollback have not been validated.
 
 ## 1. Impreza/Crosstrek increased steer torque
 
@@ -61,7 +69,7 @@ moves. Gen2 and all other platforms keep their stock limits.
 |---|---|
 | Param | `SubaruImprezaTorque` `{PERSISTENT, BOOL}` |
 | `SubaruSafetyFlags.IMPREZA_TORQUE` | `8` (into `safetyParam`) |
-| `SubaruFlags.IMPREZA_TORQUE` | `128` (into `CP.flags`, runtime-only) |
+| `SubaruFlags.IMPREZA_TORQUE` | `512` (into `CP.flags`, runtime-only) |
 | C | `SUBARU_PARAM_IMPREZA_TORQUE = 8`, `subaru_impreza_torque` |
 
 Panda holds the real limit: `SUBARU_IMPREZA_STEERING_LIMITS` is selected in `subaru_tx_hook` only
@@ -113,12 +121,12 @@ engaged or after a brake press. Scoped to Subaru — the only mode it has been v
 |---|---|
 | Params | `AlwaysOnLateral` `{PERSISTENT, BOOL}`, `AlwaysOnLateralPauseSpeed` `{PERSISTENT, FLOAT, "0.0"}` (m/s) |
 | Alt experience | `ALT_EXP_ALWAYS_ON_LATERAL` / `ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL` = `32` |
-| cereal | `SelfdriveState.alwaysOnLateral @13 :Bool` |
+| cereal | `SelfdriveState.alwaysOnLateral @14 :Bool` |
 | C | `aol_allowed`, `aol_supported`; accessor `get_aol_allowed` |
 
 **Panda.** The may-steer gate in `lateral.h` becomes `(aol_allowed || controls_allowed)`.
 `aol_allowed` requires `aol_supported` (set only by `subaru_init`) AND alt-experience bit 32 AND ACC
-main on AND valid RX checks AND no steering disengage. Every torque, rate, driver-override and
+main on AND valid RX checks AND a fresh lateral request AND no steering disengage. Every torque, rate, driver-override and
 steer-req limit is untouched, and longitudinal checks still key off `controls_allowed` alone — AOL
 never enables longitudinal.
 
@@ -128,28 +136,50 @@ otherwise only recomputed on RX, so total CAN loss would leave a stale "allowed"
 The `!steering_disengage` term is carried for future modes; Subaru never sets `steering_disengage`,
 so on this car driver override is handled entirely by the unchanged driver-torque limits.
 
-One bad whitelisted frame sets the shared `safety_rx_checks_invalid` until the next `safety_tick`
-(FrogPilot devnew's line verbatim); see the policy notes below for why this is the shared flag.
-
 **openpilot.** `selfdrived` is the sole authority for "AOL active" and publishes
 `SelfdriveState.alwaysOnLateral`; controlsd, driver monitoring and the UI consume it. No new
 sockets. While AOL steers and openpilot is disengaged, `ui_state` sets `always_on_lateral_only` and
 reports `UIStatus.ENGAGED`, so both UIs draw the full engaged lateral view (path, lane lines, wheel,
-torque bar, camera saturation, driver-monitoring icon). `ui_state.engaged` still follows `ss.enabled`,
-so settings locks and engage callbacks are unaffected. The comma 3/3X swaps its green border for teal
+torque bar, camera saturation, driver-monitoring icon). The comma 3/3X swaps its green border for teal
 to tell the modes apart; the comma 4 has no status border, so it looks exactly as when engaged.
 
-`AlwaysOnLateralGate` (`selfdrive/selfdrived/helpers.py`) mirrors FrogPilot's
-`frogpilot_card` gating exactly: cuts AOL on CAN invalid, cruise unavailable,
-park/reverse/neutral/unknown gear, `liveCalibration.calPerc < 1`, any `ET.IMMEDIATE_DISABLE` event
+The AOL gate in `selfdrive/selfdrived/helpers.py` blocks steering for invalid CAN,
+temporary or permanent steering faults, cruise unavailable,
+park/reverse/neutral/unknown gear, `extrinsicsCalibration.calPerc < 1`, any `ET.IMMEDIATE_DISABLE` event
 other than `speedTooLow`, and brake pressed below `AlwaysOnLateralPauseSpeed` while moving.
 
-Policy notes:
-- **SOFT_DISABLE does not cut AOL**, as in FrogPilot. Steer faults drop `latActive` in controlsd and
-  it returns on the next clean frame, as in FrogPilot; there is no cooldown.
+The 1.0 port also checks that the panda state is current and matches the requested
+safety model, parameters and alternative experience before allowing AOL. The startup
+grace period for alerts never grants steering permission. Losing that match while
+steering triggers a takeover alert, as do other immediate faults that cut AOL.
+Normal brake pauses and cruise-main cancellation do not trigger the fault alert.
+
+Steering feedback follows `carControl.latActive`. The restart locks and relay shutdown
+treat AOL as engaged. Heartbeat request `0xf3` carries ordinary engagement in parameter 1
+and `lateralRequested` in parameter 2. Either arms the backup siren. Each permission
+expires independently after three missed positive checks in both safety copies.
+Vehicle traffic alone cannot renew the lateral request. On each new request AOL waits for two
+distinct panda health samples, since the first can predate the heartbeat.
+The second must confirm `aolAllowed` before steering. Older firmware lacks that confirmation.
+
+Missing or invalid supervisor state stops host commands and triggers a takeover
+warning if the last valid state was engaged or steering with AOL. Driver monitoring
+lockout prevents starting or resuming AOL. Already active assistance continues
+with warnings only while the gate stays open and fresh feedback confirms steering.
+
+### Fault handling during steering-only operation
+
+- A slow but live and valid panda message stream uses the normal communication rate
+  warning. A missing, invalid or mismatched safety state still blocks steering immediately.
+- Recoverable soft faults warn the driver and allow up to three seconds for recovery.
+  Canceling cruise during that countdown preserves the time remaining. Steering
+  cannot start or restart while a soft fault persists.
+- Steering loss, missing processes, unavailable model data, camera malfunction, excessive
+  actuation, invalid calibration and active stability control require immediate takeover.
+  Steering can resume once the fault clears and all arming conditions are satisfied.
 - **A gas-pedal press (`ET.USER_DISABLE`) does not stop AOL**, and the default pause speed is `0.0`,
   meaning a brake press never pauses steering. Pause options are 0/5/10/15 mph.
-- The panda-side bad-frame latch is FrogPilot devnew's line verbatim: one bad whitelisted frame sets
+- With AOL enabled, one invalid checked frame sets
   the shared `safety_rx_checks_invalid` until the next `safety_tick`. That flag reaches
   `pandaState.safetyRxChecksInvalid`, which is what lets openpilot drop AOL and re-ramp torque from
   zero in step with the panda's own `desired_torque_last` reset. An earlier revision used a private
@@ -169,15 +199,16 @@ calibration required) is in the `crosstrek-fp` branch history.
 ## Bit allocation
 
 `SubaruSafetyFlags` 1/2/4 (GEN2 / LONG / PREGLOBAL_REVERSED_DRIVER_TORQUE) are untouched.
-Torque and SNG are live simultaneously on a Crosstrek, so they must not alias — an earlier draft
-gave both `SubaruFlags` bit 128, which would have silently enabled one from the other.
+Bit 128 in `SubaruFlags` belongs to blind-spot monitoring. Older xt builds reused it for
+raised torque, so detecting blind-spot monitoring could select 3071 in the controller
+while panda still enforced 2047. Both flag enums now reject duplicate values.
 
 | Feature | `SubaruSafetyFlags` | `SubaruFlags` |
 |---|---|---|
-| Impreza torque | `8` | `128` |
+| Impreza torque | `8` | `512` |
 | SNG | `16` | `256` |
 
-All three on ⇒ `safetyParam == 24`, `alternativeExperience == 32`, `CP.flags` includes `384`.
+All three on ⇒ `safetyParam == 24`, `alternativeExperience == 32`, `CP.flags` includes `768`.
 This is the pair `selfdrived.py` compares against `pandaStates` every cycle; a mismatch raises
 `controlsMismatch`.
 
@@ -192,17 +223,18 @@ would corrupt other brands' `CarParams`.
 **Do not reorder, and do not skip to public roads.** Enable one feature per drive; only after each
 has passed alone should all three run together.
 
-**0. All toggles off.** Confirm byte-identical stock behavior: `safetyParam == 0`,
+**0. All toggles off.** With and without blind-spot monitoring, confirm a 2047
+controller limit on the 2019 Crosstrek and stock safety settings: `safetyParam == 0`,
 `alternativeExperience == 0`, no `controlsMismatch`, no `relayMalfunction`, no EyeSight
 `Cruise_Fault`, `pandaStates[0]` matching `carParams`.
 
-**1. Impreza torque.** Toggle on, restart, confirm `pandaStates[0].safetyParam & 8` and no
-`controlsMismatch`. Then the **required hardware gate**: 3071 is an empirical community value, not
-an OEM EPS spec, and no software test can show the EPS tolerates sustained torque above 2047 without
-faulting or thermally derating. Validate empty-lot / low-speed first, then a tight curve that
-saturates stock 2047, watching `LKAS_Output` vs commanded torque, `steerSaturated`, and both steer
-fault flags. Only after a clean run at sustained saturation should the toggle be used in normal
-driving.
+**1. AOL.** Confirm pandad reflashed and `pandaStates[0].alternativeExperience == 32`. Cruise main
+on and not engaged ⇒ engaged-style onroad view (teal border on a 3X), `carControl.latActive` true, ES_LKAS torque non-zero. Brake press
+keeps steering (pause speed honored, standstill exempt); park/reverse/main-off/uncalibrated ⇒ no
+steering; toggle off ⇒ bit clear and stock behavior. **Before wide use**, run a controlled session
+(bench or empty road) watching `Steer_Warning` / `Steer_Error_1` with ACC main on and cruise
+inactive across speeds and steering inputs, checking whether a marginal EPS fault chatters (FrogPilot
+has no cooldown; if chatter shows up on this car, that is the one place a deviation is justified).
 
 **2. SNG.** Toggle off first: confirm no 0x40/0x139 from openpilot on bus 2 (`can_printer.py -b 2`).
 Toggle on: bus 2 carries openpilot's 0x40 at 100 Hz and 0x139 at 50 Hz with monotonic counters and
@@ -211,13 +243,13 @@ minute drive with varied throttle and braking, watching `accFaulted` / `Cruise_F
 counts. Only then the parking-lot test: stop behind a cooperative lead, the car should creep off
 when the lead moves; after a driver-braked stop with no lead it must not.
 
-**3. AOL.** Confirm pandad reflashed and `pandaStates[0].alternativeExperience == 32`. Cruise main
-on and not engaged ⇒ engaged-style onroad view (teal border on a 3X), `carControl.latActive` true, ES_LKAS torque non-zero. Brake press
-keeps steering (pause speed honored, standstill exempt); park/reverse/main-off/uncalibrated ⇒ no
-steering; toggle off ⇒ bit clear and stock behavior. **Before wide use**, run a controlled session
-(bench or empty road) watching `Steer_Warning` / `Steer_Error_1` with ACC main on and cruise
-inactive across speeds and steering inputs, checking whether a marginal EPS fault chatters (FrogPilot
-has no cooldown; if chatter shows up on this car, that is the one place a deviation is justified).
+**3. Impreza torque.** Toggle on, restart, confirm `pandaStates[0].safetyParam & 8` and no
+`controlsMismatch`. Then the **required hardware gate**: 3071 is an empirical community value, not
+an OEM EPS spec, and no software test can show the EPS tolerates sustained torque above 2047 without
+faulting or thermally derating. Validate empty-lot / low-speed first, then a tight curve that
+saturates stock 2047, watching `LKAS_Output` vs commanded torque, `steerSaturated`, and both steer
+fault flags. Only after a clean run at sustained saturation should the toggle be used in normal
+driving.
 
 ---
 
