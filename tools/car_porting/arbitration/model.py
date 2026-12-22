@@ -68,6 +68,16 @@ class State:
     return State(qualified=True)
 
 
+def complete_group(frames: list[tuple[str, int]]) -> bool:
+  """Compare a buffered alternative with brake-first streaming on a single bounded observation window.
+
+  The caller supplies only validated frames from one window. Counter equality
+  alone cannot disambiguate a wrap. Missing data has no implied default.
+  """
+  return (len(frames) == 3 and {kind for kind, _ in frames} == {'brake', 'drive', 'rpm'}
+          and len({counter for _, counter in frames}) == 1 and 0 <= frames[0][1] < 16)
+
+
 def decision_prefixes():
   """Find the indistinguishable prefix of ordinary and emergency message sequences.
 

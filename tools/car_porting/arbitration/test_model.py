@@ -1,7 +1,7 @@
 import unittest
 from itertools import permutations, product
 
-from model import BurstMonitor, Cycle, Owner, State, decision_prefixes
+from model import BurstMonitor, Cycle, Owner, State, complete_group, decision_prefixes
 
 
 class TestOwnership(unittest.TestCase):
@@ -9,6 +9,15 @@ class TestOwnership(unittest.TestCase):
     prefixes = list(decision_prefixes())
     self.assertEqual(len({order for order, _ in prefixes}), 6)
     self.assertEqual(sorted(len(p) for _, p in prefixes), [0, 0, 1, 1, 2, 2])
+
+  def test_grouping_requires_all_companions(self):
+    for order, _ in decision_prefixes():
+      group = [(kind, 15) for kind in order]
+      self.assertTrue(complete_group(group))
+      for i in range(3):
+        self.assertFalse(complete_group(group[:i] + group[i + 1:]))
+        self.assertFalse(complete_group([*group, group[i]]))
+        self.assertFalse(complete_group([*group[:i], (order[i], 0), *group[i + 1:]]))
 
   def test_release_requires_new_qualification(self):
     state = State()
