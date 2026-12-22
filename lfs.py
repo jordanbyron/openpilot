@@ -383,6 +383,15 @@ def prune():
   print(f"Pruned {removed} objects ({freed / 1024**2:.1f} MiB)")
 
 
+def safe_path(name):
+  relative = Path(name)
+  return not any((ROOT / part).is_symlink() for part in (relative, *relative.parents))
+
+
+def is_pointer(path, obj):
+  return path.is_file() and path.stat().st_size <= 1024 and parse_pointer(path.read_bytes()) == obj
+
+
 def pull(exclude=None):
   install()
   found = pointers_for_index()
@@ -394,14 +403,8 @@ def pull(exclude=None):
   materialized = []
   for (oid, size), paths in found.items():
     for name in paths:
-      relative = Path(name)
-      if any((ROOT / part).is_symlink() for part in (relative, *relative.parents)):
-        continue
-      path = ROOT / relative
-      try:
-        if path.stat().st_size > 1024 or parse_pointer(path.read_bytes()) != (oid, size):
-          continue
-      except (FileNotFoundError, IsADirectoryError):
+      path = ROOT / name
+      if not safe_path(name) or not is_pointer(path, (oid, size)):
         continue
       with tempfile.TemporaryDirectory(prefix=path.name + "-", dir=path.parent) as directory:
         tmp = shutil.copyfile(object_path(oid), Path(directory) / "object")
@@ -413,6 +416,26 @@ def pull(exclude=None):
     entries = git("--literal-pathspecs", "-C", str(ROOT), "ls-files", "--stage", "-z", "--", *materialized)
     git("update-index", "-z", "--index-info", stdin=entries)
     git("update-index", "-q", "--refresh", check=False)
+
+
+def verify_checkout(repair=False):
+  """Verify indexed LFS files before starting the device. Only hydrate intact pointers."""
+  found = pointers_for_index()
+  if not found:
+    sys.exit("No indexed LFS pointers found")
+  if repair and any(safe_path(name) and is_pointer(ROOT / name, obj) for obj, paths in found.items() for name in paths):
+    # The legacy xt updater may have switched trees without running the target LFS client.
+    pull(exclude="")
+
+  failures = []
+  for (oid, size), paths in found.items():
+    for name in paths:
+      path = ROOT / name
+      if not safe_path(name) or not valid(path, size) or hash_file(path) != oid:
+        failures.append(name)
+  if failures:
+    sys.exit("Missing or invalid LFS content: " + ", ".join(failures))
+  print(f"Verified {sum(map(len, found.values()))} LFS files")
 
 
 def bucket_request(path, data=None):
@@ -499,7 +522,7 @@ def pre_push(remote):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("command", choices=("filter-process", "pull", "pre-push", "install", "ls-files", "prune"))
+  parser.add_argument("command", choices=("filter-process", "pull", "pre-push", "install", "ls-files", "prune", "verify", "ensure"))
   parser.add_argument("remote", nargs="?", default="origin")
   parser.add_argument("url", nargs="?")
   parser.add_argument("--exclude", help="comma-separated path globs to leave as pointers; overrides lfs.fetchexclude")
@@ -508,6 +531,8 @@ def main():
     filter_process()
   elif args.command == "pull":
     pull(args.exclude)
+  elif args.command in ("verify", "ensure"):
+    verify_checkout(repair=args.command == "ensure")
   elif args.command == "pre-push":
     pre_push(args.remote)
   elif args.command == "install":

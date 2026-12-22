@@ -17,6 +17,46 @@ AOL permission and Subaru configuration. Only the torque steering check uses AOL
 The release's always-on sleep detection is independent of the fork's engaged driver
 monitoring during AOL.
 
+## Staging an upgrade from xt
+
+Keep the working xt checkout, its stock Git LFS objects, a settings backup and a
+verified recovery image for AGNOS 20.1. Rehearse the switch and recovery on a bench
+before replacing an installation. The target needs AGNOS 20.8. The old updater can
+leave pointer files in place of the models and updater. Stage a separate checkout
+with network access and enough disk for both versions.
+
+```bash
+set -e
+GIT_LFS_SKIP_SMUDGE=1 git clone --branch xt-v1 https://github.com/jordanbyron/openpilot.git openpilot-v1
+cd openpilot-v1
+git rev-parse HEAD
+git submodule sync --recursive
+git submodule update --init --recursive
+git submodule status --recursive
+./tools/lfs.sh pull --exclude=''
+./tools/lfs.sh verify
+```
+
+Compare HEAD to the reviewed PR revision. Stop if any submodule has a leading
+`-`, `+` or `U`. Expect panda `fa2218ce` and opendbc `5a440347`. Verification
+checks the size and SHA-256 of each regular file represented by an indexed pointer
+(245 in this revision). On AGNOS, Git checkouts run `tools/lfs.sh ensure` before
+OS initialization. It can hydrate intact pointers despite the legacy exclusion.
+If verification fails, startup stops. Preserve local edits and restage a clean copy.
+
+Use the verified tree with the device's normal installation and boot process on
+the bench. Confirm the OS version, matching panda firmware, successful modeld
+and dmonitoringmodeld startup and fresh model outputs. Check all three switches
+before connecting to a vehicle. Measure alert timing, torque cutoff, siren and
+relay behavior under supervisor loss and USB loss separately.
+
+For rollback, power down and use the saved recovery image to restore AGNOS 20.1
+and the separate xt checkout at `d33c1780`. Restore its pinned submodules
+(including opendbc `86ab3c2c`), run `git lfs pull` and `git lfs fsck` with its
+stock filters and confirm its own panda firmware and both models load. Recheck
+preferences. A branch switch alone leaves OS and firmware recovery unresolved.
+Device installation and rollback have not been validated.
+
 ## 1. Impreza/Crosstrek increased steer torque
 
 Raises the LKAS torque cap on `SUBARU_IMPREZA` from 2047 to 3071 (1.5x) and divides the PID gains
@@ -84,7 +124,7 @@ engaged or after a brake press. Scoped to Subaru — the only mode it has been v
 
 **Panda.** The may-steer gate in `lateral.h` becomes `(aol_allowed || controls_allowed)`.
 `aol_allowed` requires `aol_supported` (set only by `subaru_init`) AND alt-experience bit 32 AND ACC
-main on AND valid RX checks AND no steering disengage. Every torque, rate, driver-override and
+main on AND valid RX checks AND a fresh lateral request AND no steering disengage. Every torque, rate, driver-override and
 steer-req limit is untouched, and longitudinal checks still key off `controls_allowed` alone — AOL
 never enables longitudinal.
 
@@ -114,9 +154,15 @@ Normal brake pauses and cruise-main cancellation do not trigger the fault alert.
 
 Steering feedback follows `carControl.latActive`. The restart locks and relay shutdown
 treat AOL as engaged. Heartbeat request `0xf3` carries ordinary engagement in parameter 1
-and lateral assistance in parameter 2. Either arms the backup siren, but only parameter 1
-counts for panda's three-tick controls permission timeout. Older firmware ignores
-parameter 2, so it cannot provide the steering-only backup siren.
+and `lateralRequested` in parameter 2. Either arms the backup siren. Each permission
+expires independently after three missed positive checks in both safety copies.
+Vehicle traffic alone cannot renew the lateral request. AOL waits for panda's
+`aolAllowed` confirmation before steering. Older firmware lacks that confirmation.
+
+Missing or invalid supervisor state stops host commands and triggers a takeover
+warning if the last valid state was engaged or steering with AOL. Driver monitoring
+lockout prevents starting or resuming AOL. Already active assistance continues
+with warnings only while the gate stays open and fresh feedback confirms steering.
 
 ### Fault handling during steering-only operation
 

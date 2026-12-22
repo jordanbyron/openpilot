@@ -79,6 +79,12 @@ function launch {
 
   # hardware specific init
   if [ -f /AGNOS ]; then
+    # Legacy xt can hand us LFS pointers, including the AGNOS updater itself.
+    # Stop before flashing or starting manager if the checkout cannot be verified.
+    if [ -e "$DIR/.git" ] && ! "$DIR/tools/lfs.sh" ensure; then
+      echo "openpilot assets unavailable. Check connectivity and verify the checkout before restarting."
+      exit 1
+    fi
     agnos_init
   fi
 
