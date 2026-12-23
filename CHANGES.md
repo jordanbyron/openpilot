@@ -153,6 +153,10 @@ safety model, parameters and alternative experience before allowing AOL. The sta
 grace period for alerts never grants steering permission. Losing that match while
 steering triggers a takeover alert, as do other immediate faults that cut AOL.
 Normal brake pauses and cruise-main cancellation do not trigger the fault alert.
+The panda reports a confirmed main-off (`PandaState.accMainOff`) in the same health packet as
+`aolAllowed`. `selfdrived` treats it like main off in `carState`, because the two arrive separately
+and comparing them raised a false Controls Mismatch. After main comes back on, the next panda report
+can take 100 ms. A SET pressed before it is rejected and canceled, and must be pressed again.
 
 Steering feedback follows `carControl.latActive`. The restart locks and relay shutdown
 treat AOL as engaged. Heartbeat request `0xf3` carries ordinary engagement in parameter 1

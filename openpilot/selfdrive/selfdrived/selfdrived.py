@@ -131,6 +131,7 @@ class SelfdriveD:
     self.not_running_prev = None
     self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.panda_ready = False
+    self.panda_main_off = False
     self.panda_lateral_allowed = False
     self.lateral_request_time = 0
     self.first_lateral_health = 0
@@ -187,7 +188,12 @@ class SelfdriveD:
     if self.lateral_request_time and health_time > self.lateral_request_time and not self.first_lateral_health:
       self.first_lateral_health = health_time
     self.panda_lateral_allowed = self.panda_ready and states[0].aolAllowed and 0 < self.first_lateral_health < health_time
-    lost_lateral_safety = self.state_machine.always_on_lateral and not self.panda_lateral_allowed
+    # carState can lag the panda by any number of samples, so main off is only a veto here.
+    # Editing carState instead would create an enable edge when the veto clears.
+    self.panda_main_off = self.panda_ready and states[0].accMainOff
+    if self.panda_main_off and EventName.wrongCarMode not in self.events.names:
+      self.events.add(EventName.wrongCarMode)
+    lost_lateral_safety = self.state_machine.always_on_lateral and not self.panda_lateral_allowed and not self.panda_main_off
     if (mismatch and self.sm.frame * DT_CTRL > 10.) or invalid_rx or self.mismatch_counter >= 200 or lost_lateral_safety:
       self.events.add(EventName.controlsMismatch)
 
@@ -609,8 +615,8 @@ class SelfdriveD:
         # CarEvents can suppress the normal fault alert after driver override.
         if self.state_machine.always_on_lateral and not self.enabled and CS.steerFaultTemporary and EventName.steerTempUnavailable not in self.events.names:
           self.events.add(EventName.steerTempUnavailable)
-        request_lateral = self.panda_ready and self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc,
-                                                                   self.always_on_lateral_pause_speed)
+        request_lateral = self.panda_ready and not self.panda_main_off and \
+                          self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc, self.always_on_lateral_pause_speed)
       lateral_active = self.sm.alive['carControl'] and self.sm.valid['carControl'] and self.sm['carControl'].latActive
       self.enabled, self.active = self.state_machine.update(self.events, request_lateral, lateral_active=lateral_active,
                                                            lateral_allowed=self.panda_lateral_allowed)
