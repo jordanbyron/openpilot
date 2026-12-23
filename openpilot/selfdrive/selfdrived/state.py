@@ -21,6 +21,9 @@ class StateMachine:
              steering_fault: bool = False, main_off_seen: bool = False):
     was_steering = self.always_on_lateral or self.state in ACTIVE_STATES
     was_soft_disabling = self.state == State.softDisabling or (self.always_on_lateral and self.soft_disable_timer > 0)
+    # AOL isn't steering a stopped car, so parking has nothing to hand back and no reason to warn. A countdown already
+    # running, or cruise that was still engaged, does.
+    parking = events.parking() and self.state == State.disabled and not was_soft_disabling
     # decrement the soft disable timer at every step, as it's reset on
     # entrance in SOFT_DISABLING state
     self.soft_disable_timer = max(0, self.soft_disable_timer - 1)
@@ -111,7 +114,9 @@ class StateMachine:
     # Steering-only operation must never enter an enabled cruise state to run its
     # takeover countdown. Continue an existing countdown if cruise was canceled.
     if not enabled and (self.always_on_lateral or always_on_lateral):
-      if events.contains(ET.SOFT_DISABLE):
+      if parking:
+        always_on_lateral = False
+      elif events.contains(ET.SOFT_DISABLE):
         if self.always_on_lateral:
           if events.requires_lateral_takeover():
             self.soft_disable_timer = 0

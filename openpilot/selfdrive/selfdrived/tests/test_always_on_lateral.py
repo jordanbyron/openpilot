@@ -291,6 +291,8 @@ class TraceTestCase(LateralSafetyTestCase):
   # whether carState shows cruise engaged before the panda's report, and in the stale samples after it
   CRUISE = {"disabled": (False, False), "active": (True, True), "enabling": (False, True), "canceled": (True, False)}
   MAIN_OFF = {"aolAllowed": False, "controlsAllowed": False, "accMainOff": True}
+  COUNTDOWN = int(SOFT_DISABLE_TIME / DT_CTRL)
+  STEERING = STOPPED | {"alwaysOnLateral": True, "lateralRequested": True, "latActive": True}
   UNEXPLAINED = {"aolAllowed": False}
 
   def setUp(self):
@@ -362,6 +364,20 @@ class TraceTestCase(LateralSafetyTestCase):
   def assert_takeover(self):
     assert not self.flags()["alwaysOnLateral"] and not self.flags()["active"]
     assert self.alert() == ("TAKE CONTROL IMMEDIATELY", "Controls Mismatch")
+
+  def resumes(self, **kwargs):
+    """Healthy cycles with fresh panda reports, enough to arm from scratch."""
+    for _ in range(6):
+      self.cycle(**({"panda": {}} | kwargs))
+    return self.flags()["alwaysOnLateral"]
+
+  def assert_locked_until_main_cycles(self):
+    assert not self.resumes()
+    assert not self.flags()["lateralRequested"] and not self.flags()["latActive"]
+    self.cycle(main=False)
+    assert self.flags() == self.STOPPED
+    assert self.resumes()
+    assert self.flags() == self.STEERING
 
 
 class TestMainOffTraces(TraceTestCase):
@@ -504,8 +520,6 @@ class TestMainOffTraces(TraceTestCase):
 
 class TestTakeoverLockout(TraceTestCase):
   """After a takeover AOL stays off until main is switched off and on. Normal pauses resume by themselves."""
-  STEERING = TraceTestCase.STOPPED | {"alwaysOnLateral": True, "lateralRequested": True, "latActive": True}
-  COUNTDOWN = int(SOFT_DISABLE_TIME / DT_CTRL)
   IMMEDIATE = {
     "permission": {"panda": TraceTestCase.UNEXPLAINED},
     "invalid_rx": {"panda": {"safetyRxChecksInvalid": True}},
@@ -514,20 +528,6 @@ class TestTakeoverLockout(TraceTestCase):
     "acc_fault": {"accFaulted": True},
     "steer_permanent": {"steerFaultPermanent": True},
   }
-
-  def resumes(self, **kwargs):
-    """Healthy cycles with fresh panda reports, enough to arm from scratch."""
-    for _ in range(6):
-      self.cycle(**({"panda": {}} | kwargs))
-    return self.flags()["alwaysOnLateral"]
-
-  def assert_locked_until_main_cycles(self):
-    assert not self.resumes()
-    assert not self.flags()["lateralRequested"] and not self.flags()["latActive"]
-    self.cycle(main=False)
-    assert self.flags() == self.STOPPED
-    assert self.resumes()
-    assert self.flags() == self.STEERING
 
   @parameterized.expand([(name, cruise) for name in IMMEDIATE for cruise in (False, True)])
   def test_immediate_takeover_locks_out(self, name, cruise):
@@ -756,6 +756,111 @@ class TestTakeoverLockout(TraceTestCase):
     self.cycle(panda=self.UNEXPLAINED)
     assert not self.resumes()
     self.sd.state_machine = StateMachine()
+    assert self.resumes()
+
+
+class TestParking(TraceTestCase):
+  STOP = {"brakePressed": True, "standstill": True, "vEgo": 0.}
+  OPENED = [{"doorOpen": True}, {"seatbeltUnlatched": True}, {"gearShifter": GearShifter.neutral}, {"gearShifter": GearShifter.reverse},
+            {"gearShifter": GearShifter.park}, {"doorOpen": True, "seatbeltUnlatched": True, "gearShifter": GearShifter.park}]
+
+  def silent(self):
+    return self.published["selfdriveState"].selfdriveState.alertSound == log.SelfdriveState.AudibleAlert.none
+
+  @parameterized.expand([(o,) for o in OPENED])
+  def test_parking_is_silent_and_ends_aol(self, opened):
+    self.steer()
+    self.cycle(**self.STOP)
+    for _ in range(self.COUNTDOWN + 20):
+      flags = self.cycle(panda={}, **(self.STOP | opened))
+      assert self.silent() and "disengage" not in self.alert()[0]
+      assert not flags["alwaysOnLateral"] and not flags["lateralRequested"]
+    # still out of drive or opened up, now off the brake and moving
+    assert self.cycle(panda={}, **opened) == self.STOPPED
+    assert self.resumes()
+
+  def test_recorded_parking_sequence_is_silent(self):
+    self.steer()
+    for change in ({}, {"seatbeltUnlatched": True}, {"seatbeltUnlatched": True, "gearShifter": GearShifter.neutral},
+                   {"seatbeltUnlatched": True, "gearShifter": GearShifter.reverse}, {"seatbeltUnlatched": True, "gearShifter": GearShifter.park},
+                   {"seatbeltUnlatched": True, "gearShifter": GearShifter.park, "brakePressed": False}):
+      for _ in range(6):
+        self.cycle(**(self.STOP | change))
+        assert self.silent()
+
+  @parameterized.expand([(o, s) for o in OPENED for s in ({}, {"brakePressed": True, "vEgo": .6}, {"standstill": True, "vEgo": 0.})])
+  def test_rolling_or_off_the_brake_still_warns(self, opened, speed):
+    self.steer()
+    self.cycle(**(speed | opened))
+    assert not self.silent()
+    assert self.alert()[0] == "openpilot will disengage"
+
+  @parameterized.expand([(o,) for o in OPENED])
+  def test_parking_does_not_hide_a_fault(self, opened):
+    self.steer()
+    self.cycle(**self.STOP)
+    self.slow_messages(True)
+    self.cycle(panda={}, **(self.STOP | opened))
+    assert not self.silent()
+
+  @parameterized.expand(["doorOpen", "seatbeltUnlatched"])
+  def test_opening_up_does_not_cut_a_fault_countdown_short(self, field):
+    self.steer()
+    self.slow_messages(True)
+    for i in range(self.COUNTDOWN + 1):
+      self.cycle(panda={}, **(self.STOP | {field: i > 0}))
+      assert not self.silent()
+    self.slow_messages(False)
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand([(o,) for o in OPENED])
+  def test_parking_does_not_hide_a_takeover(self, opened):
+    self.steer()
+    self.cycle(**self.STOP)
+    self.cycle(panda=self.UNEXPLAINED, **(self.STOP | opened))
+    self.assert_takeover()
+    assert not self.silent()
+
+  # reverse ends cruise with an alert of its own
+  @parameterized.expand([(o, cruise) for o in OPENED if o != {"gearShifter": GearShifter.reverse} for cruise in (True, False)])
+  def test_cruise_still_warns(self, opened, cruise):
+    # cruise False is the cycle cruise drops out
+    self.steer(cruise=True)
+    self.cycle(cruise=cruise, **(self.STOP | opened))
+    assert self.alert()[0] == "openpilot will disengage"
+    assert self.sd.state_machine.soft_disable_timer == self.COUNTDOWN
+
+  @parameterized.expand(["doorOpen", "seatbeltUnlatched"])
+  def test_countdown_from_rolling_survives_a_stop(self, field):
+    self.steer()
+    for i in range(self.COUNTDOWN + 1):
+      self.cycle(panda={}, **({field: True} | (self.STOP if 2 <= i < 10 else {})))
+      assert not self.silent()
+    self.assert_locked_until_main_cycles()
+
+  def test_countdown_survives_a_fault_that_flickers(self):
+    self.steer()
+    for i in range(self.COUNTDOWN + 1):
+      self.slow_messages(i != 1)
+      self.cycle(panda={}, **(self.STOP | {"doorOpen": i > 0}))
+      assert not self.silent()
+    self.slow_messages(False)
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand(["doorOpen", "seatbeltUnlatched"])
+  def test_driving_off_opened_up_does_not_steer(self, field):
+    """Parking is a pause like any other: no steering until it clears, and nothing to lock out."""
+    self.steer()
+    self.cycle(**(self.STOP | {field: True}))
+    for _ in range(self.COUNTDOWN + 20):
+      assert self.cycle(panda={}, **{field: True}) == self.STOPPED
+    assert self.resumes()
+
+  def test_fault_after_parking_does_not_lock_out(self):
+    self.steer()
+    self.cycle(**(self.STOP | {"doorOpen": True}))
+    self.cycle(**(self.STOP | {"doorOpen": True, "steerFaultPermanent": True}))
+    assert self.cycle(panda={}, steerFaultPermanent=True) == self.STOPPED
     assert self.resumes()
 
 

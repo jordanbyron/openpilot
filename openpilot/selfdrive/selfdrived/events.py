@@ -91,6 +91,10 @@ class Events:
       driver += [EventName.doorOpen, EventName.seatbeltNotLatched]
     return any(e not in driver and ET.SOFT_DISABLE in EVENTS.get(e, {}) for e in self.events)
 
+  def parking(self) -> bool:
+    """Whether the car is held at a stop on the brake and nothing but the driver getting ready to leave it is soft disabling."""
+    return EventName.preEnableStandstill in self.events and self.contains(ET.SOFT_DISABLE) and not self.soft_disable_is_a_fault()
+
   def create_alerts(self, event_types: list[str], callback_args=None):
     if callback_args is None:
       callback_args = []
