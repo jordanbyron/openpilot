@@ -821,11 +821,47 @@ class TestParking(TraceTestCase):
     self.assert_takeover()
     assert not self.silent()
 
-  @parameterized.expand([(o,) for o in OPENED])
-  def test_cruise_still_warns(self, opened):
+  # reverse ends cruise with an alert of its own
+  @parameterized.expand([(o, cruise) for o in OPENED if o != {"gearShifter": GearShifter.reverse} for cruise in (True, False)])
+  def test_cruise_still_warns(self, opened, cruise):
+    # cruise False is the cycle cruise drops out
     self.steer(cruise=True)
-    self.cycle(cruise=True, **(self.STOP | opened))
-    assert not self.silent()
+    self.cycle(cruise=cruise, **(self.STOP | opened))
+    assert self.alert()[0] == "openpilot will disengage"
+    assert self.sd.state_machine.soft_disable_timer == self.COUNTDOWN
+
+  @parameterized.expand(["doorOpen", "seatbeltUnlatched"])
+  def test_countdown_from_rolling_survives_a_stop(self, field):
+    self.steer()
+    for i in range(self.COUNTDOWN + 1):
+      self.cycle(panda={}, **({field: True} | (self.STOP if 2 <= i < 10 else {})))
+      assert not self.silent()
+    self.assert_locked_until_main_cycles()
+
+  def test_countdown_survives_a_fault_that_flickers(self):
+    self.steer()
+    for i in range(self.COUNTDOWN + 1):
+      self.slow_messages(i != 1)
+      self.cycle(panda={}, **(self.STOP | {"doorOpen": i > 0}))
+      assert not self.silent()
+    self.slow_messages(False)
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand(["doorOpen", "seatbeltUnlatched"])
+  def test_driving_off_opened_up_does_not_steer(self, field):
+    """Parking is a pause like any other: no steering until it clears, and nothing to lock out."""
+    self.steer()
+    self.cycle(**(self.STOP | {field: True}))
+    for _ in range(self.COUNTDOWN + 20):
+      assert self.cycle(panda={}, **{field: True}) == self.STOPPED
+    assert self.resumes()
+
+  def test_fault_after_parking_does_not_lock_out(self):
+    self.steer()
+    self.cycle(**(self.STOP | {"doorOpen": True}))
+    self.cycle(**(self.STOP | {"doorOpen": True, "steerFaultPermanent": True}))
+    assert self.cycle(panda={}, steerFaultPermanent=True) == self.STOPPED
+    assert self.resumes()
 
 
 class TestLateralFaults(OpenpilotTestCase):
