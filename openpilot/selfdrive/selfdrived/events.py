@@ -84,6 +84,13 @@ class Events:
                      EventName.commIssue, EventName.cameraMalfunction, EventName.bigModelFailed,
                      EventName.excessiveActuation, EventName.calibrationInvalid, EventName.espActive) for e in self.events)
 
+  def soft_disable_is_a_fault(self) -> bool:
+    """Whether a soft disable has a cause other than the driver changing gear, or opening up the car at a braked stop."""
+    driver = [EventName.wrongGear]
+    if EventName.preEnableStandstill in self.events:
+      driver += [EventName.doorOpen, EventName.seatbeltNotLatched]
+    return any(e not in driver and ET.SOFT_DISABLE in EVENTS.get(e, {}) for e in self.events)
+
   def create_alerts(self, event_types: list[str], callback_args=None):
     if callback_args is None:
       callback_args = []

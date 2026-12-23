@@ -15,12 +15,16 @@ class StateMachine:
     self.soft_disable_timer = 0
     self.always_on_lateral = False
     self.lateral_requested = False
+    self.lateral_lockout = False
 
-  def update(self, events: Events, always_on_lateral: bool = False, *, lateral_active: bool = False, lateral_allowed: bool = False):
+  def update(self, events: Events, always_on_lateral: bool = False, *, lateral_active: bool = False, lateral_allowed: bool = False,
+             steering_fault: bool = False, main_off_seen: bool = False):
+    was_steering = self.always_on_lateral or self.state in ACTIVE_STATES
     was_soft_disabling = self.state == State.softDisabling or (self.always_on_lateral and self.soft_disable_timer > 0)
     # decrement the soft disable timer at every step, as it's reset on
     # entrance in SOFT_DISABLING state
     self.soft_disable_timer = max(0, self.soft_disable_timer - 1)
+    countdown_expired = was_soft_disabling and self.soft_disable_timer == 0
 
     self.current_alert_types = [ET.PERMANENT]
     # Lockout blocks entry, including resuming after a pause. Preserve assistance
@@ -111,6 +115,7 @@ class StateMachine:
         if self.always_on_lateral:
           if events.requires_lateral_takeover():
             self.soft_disable_timer = 0
+            countdown_expired = True
           elif not was_soft_disabling:
             self.soft_disable_timer = int(SOFT_DISABLE_TIME / DT_CTRL)
           self.current_alert_types.append(ET.SOFT_DISABLE)
@@ -118,6 +123,15 @@ class StateMachine:
         always_on_lateral = always_on_lateral and self.always_on_lateral and self.soft_disable_timer > 0
       else:
         self.soft_disable_timer = 0
+
+    # After a fault ends steering, AOL stays off until the driver switches main off and on. Seeing main off is enough
+    # to unlock, since AOL cannot be requested again until main is on. A fault in the same cycle still locks.
+    if main_off_seen:
+      self.lateral_lockout = False
+    if (was_steering and (steering_fault or events.disables_always_on_lateral())) or \
+       (countdown_expired and events.soft_disable_is_a_fault()):
+      self.lateral_lockout = True
+    always_on_lateral = always_on_lateral and not self.lateral_lockout
 
     # Request the heartbeat before starting the torque ramp. Only a subsequent
     # panda health packet can confirm that RX and heartbeat checks passed.

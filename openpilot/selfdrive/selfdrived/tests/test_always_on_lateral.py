@@ -124,7 +124,7 @@ class LateralSafetyTestCase(OpenpilotTestCase):
       sd.sm.alive[service] = sd.sm.valid[service] = sd.sm.freq_ok[service] = True
     self.sd = sd
     self.cs = make_CS()
-    self.sample = patch.object(sd, "data_sample", return_value=self.cs)
+    self.sample = patch.object(sd, "data_sample", side_effect=lambda: self.cs.as_reader())
     self.sample.start()
     self.addCleanup(self.sample.stop)
 
@@ -221,6 +221,10 @@ class TestLateralSafety(LateralSafetyTestCase):
     assert not step(alternativeExperience=0)
     assert EventName.controlsMismatch in sd.events.names
     assert ET.IMMEDIATE_DISABLE in sd.state_machine.current_alert_types
+    assert not step()
+    self.cs.cruiseState.available = False
+    assert not step()
+    self.cs.cruiseState.available = True
     assert step()
     sd.sm.alive["pandaStates"] = False
     assert not step()
@@ -280,7 +284,7 @@ class TestLateralSafety(LateralSafetyTestCase):
     assert ET.SOFT_DISABLE in sd.state_machine.current_alert_types
 
 
-class TestMainOffTraces(LateralSafetyTestCase):
+class TraceTestCase(LateralSafetyTestCase):
   """Cycle-by-cycle traces. Each cycle has its own carState sample, and pandaStates only changes when a report is passed."""
   STOPPED = {"enabled": False, "active": False, "alwaysOnLateral": False, "lateralRequested": False, "latActive": False}
   NO_ENTRY = ("openpilot Unavailable", "Enable Adaptive Cruise to Engage")
@@ -315,6 +319,7 @@ class TestMainOffTraces(LateralSafetyTestCase):
     else:
       self.car_sample = make_CS(**{"cruiseState.available": main, "cruiseState.enabled": cruise}, **car_state).as_reader()
     sd.sm.frame += 1
+    sd.sm.updated["pandaStates"] = panda is not None
     if panda is not None:
       values = {"safetyModel": "subaru", "aolAllowed": True, "controlsAllowed": True, "alternativeExperience": sd.CP.alternativeExperience}
       sd.sm.data["pandaStates"] = [log.PandaState.new_message(**(values | panda))]
@@ -330,6 +335,9 @@ class TestMainOffTraces(LateralSafetyTestCase):
     ss = self.published["selfdriveState"].selfdriveState
     flags = {f: getattr(ss, f) for f in ("enabled", "active", "alwaysOnLateral", "lateralRequested")}
     return flags | {"latActive": self.published["carControl"].carControl.latActive}
+
+  def slow_messages(self, slow):
+    self.sd.sm.freq_ok["pandaStates"] = not slow
 
   def cancels_cruise(self):
     return self.published["carControl"].carControl.cruiseControl.cancel
@@ -354,6 +362,11 @@ class TestMainOffTraces(LateralSafetyTestCase):
   def assert_takeover(self):
     assert not self.flags()["alwaysOnLateral"] and not self.flags()["active"]
     assert self.alert() == ("TAKE CONTROL IMMEDIATELY", "Controls Mismatch")
+
+
+class TestMainOffTraces(TraceTestCase):
+  CRUISE = TraceTestCase.CRUISE
+  MAIN_OFF = TraceTestCase.MAIN_OFF
 
   @parameterized.expand([(c, lead) for c in CRUISE for lead in (0, 1, 2, 3, 12)])
   def test_main_off_is_quiet_when_panda_leads(self, cruise, lead):
@@ -489,6 +502,263 @@ class TestMainOffTraces(LateralSafetyTestCase):
     assert self.cycle(cruise=True, panda={"aolAllowed": False})["enabled"]
 
 
+class TestTakeoverLockout(TraceTestCase):
+  """After a takeover AOL stays off until main is switched off and on. Normal pauses resume by themselves."""
+  STEERING = TraceTestCase.STOPPED | {"alwaysOnLateral": True, "lateralRequested": True, "latActive": True}
+  COUNTDOWN = int(SOFT_DISABLE_TIME / DT_CTRL)
+  IMMEDIATE = {
+    "permission": {"panda": TraceTestCase.UNEXPLAINED},
+    "invalid_rx": {"panda": {"safetyRxChecksInvalid": True}},
+    "relay": {"panda": {"faults": ["relayMalfunction"]}},
+    "can": {"canValid": False},
+    "acc_fault": {"accFaulted": True},
+    "steer_permanent": {"steerFaultPermanent": True},
+  }
+
+  def resumes(self, **kwargs):
+    """Healthy cycles with fresh panda reports, enough to arm from scratch."""
+    for _ in range(6):
+      self.cycle(**({"panda": {}} | kwargs))
+    return self.flags()["alwaysOnLateral"]
+
+  def assert_locked_until_main_cycles(self):
+    assert not self.resumes()
+    assert not self.flags()["lateralRequested"] and not self.flags()["latActive"]
+    self.cycle(main=False)
+    assert self.flags() == self.STOPPED
+    assert self.resumes()
+    assert self.flags() == self.STEERING
+
+  @parameterized.expand([(name, cruise) for name in IMMEDIATE for cruise in (False, True)])
+  def test_immediate_takeover_locks_out(self, name, cruise):
+    self.steer(cruise)
+    assert self.cycle(cruise=cruise, **self.IMMEDIATE[name]) == self.STOPPED
+    assert self.alert()[0] == "TAKE CONTROL IMMEDIATELY"
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand(["commIssue", "processNotRunning"])
+  def test_soft_fault_without_a_countdown_locks_out(self, name):
+    self.steer()
+    if name == "commIssue":
+      self.sd.sm.valid["modelV2"] = False
+    else:
+      self.sd.sm.recv_frame["managerState"] = 1
+      self.sd.sm.data["managerState"] = log.ManagerState.new_message(processes=[{"name": "x", "running": False, "shouldBeRunning": True}])
+    assert self.cycle() == self.STOPPED
+    assert self.alert()[0] == "TAKE CONTROL IMMEDIATELY"
+    self.sd.sm.valid["modelV2"] = True
+    self.sd.sm.data["managerState"] = log.ManagerState.new_message()
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand([(cruise, expires) for cruise in ("disabled", "active", "canceled") for expires in (False, True)])
+  def test_countdown_locks_out_only_when_it_runs_out(self, cruise, expires):
+    self.steer(cruise != "disabled")
+    self.slow_messages(True)
+    for i in range(self.COUNTDOWN):
+      assert self.cycle(cruise=cruise == "active" or (cruise == "canceled" and i < 100), panda={})["latActive"]
+    if expires:
+      assert not self.cycle(cruise=cruise == "active", panda={})["latActive"]
+    self.slow_messages(False)
+    if expires:
+      self.assert_locked_until_main_cycles()
+    else:
+      assert self.cycle(cruise=cruise == "active", panda={})["latActive"]
+
+  @parameterized.expand([(fault, cruise, cycles, torque) for fault in ("steerFaultTemporary", "steerFaultPermanent") for cruise in (False, True)
+                         for cycles in (1, 299, 300, 301, 330) for torque in ("none", "recent", "onset", "throughout")])
+  def test_steering_fault_locks_out_whatever_warning_is_shown(self, fault, cruise, cycles, torque):
+    self.steer(cruise)
+    self.sd.car_events.steering_unpressed = 0 if torque == "recent" else 1000
+    for i in range(cycles):
+      pressed = torque == "throughout" or (torque == "onset" and i < 2)
+      assert not self.cycle(cruise=cruise, panda={}, steeringPressed=pressed, **{fault: True})["latActive"]
+    assert not self.resumes(cruise=cruise)
+    self.assert_locked_until_main_cycles()
+
+  def test_steering_fault_that_ends_at_a_standstill_locks_out(self):
+    self.steer()
+    for i in range(330):
+      self.cycle(steerFaultTemporary=True, standstill=i > 100, brakePressed=i > 100, vEgo=0. if i > 100 else 20.)
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand([298, 299, 300, 301])
+  def test_canceling_cruise_keeps_the_steering_fault_lockout(self, canceled_at):
+    self.steer(cruise=True)
+    self.sd.car_events.steering_unpressed = 1000
+    for i in range(310):
+      self.cycle(cruise=i < canceled_at, panda={}, steerFaultTemporary=True)
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand([(cruise, start) for cruise in (False, True) for start in (0, 298, 299, 300, 301)])
+  def test_steering_fault_overlapping_a_countdown_locks_out(self, cruise, start):
+    self.steer(cruise)
+    self.sd.car_events.steering_unpressed = 1000
+    self.slow_messages(True)
+    for i in range(330):
+      self.cycle(cruise=cruise, panda={}, steerFaultTemporary=start <= i < 310)
+    self.slow_messages(False)
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand([(cruise, change) for cruise in (False, True) for change in (1, 299, 300)])
+  def test_countdown_continues_when_the_fault_changes(self, cruise, change):
+    self.steer(cruise)
+    for i in range(self.COUNTDOWN + 1):
+      self.slow_messages(i < change)
+      self.cycle(cruise=cruise, panda={}, doorOpen=i >= change)
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand([(cruise, opened) for cruise in (False, True) for opened in ({}, {"doorOpen": True}, {"seatbeltUnlatched": True},
+                                                                                    {"gearShifter": GearShifter.neutral})])
+  def test_stopping_does_not_excuse_another_fault(self, cruise, opened):
+    self.steer(cruise)
+    self.slow_messages(True)
+    for i in range(self.COUNTDOWN + 1):
+      stopped = {"brakePressed": True, "standstill": True, "vEgo": 0.} if i >= 270 else {}
+      # leaving a driving gear itself ends AOL, so do it once the countdown is over
+      self.cycle(cruise=cruise and not stopped, panda={}, **stopped, **(opened if i >= 270 and ("gearShifter" not in opened or i == 300) else {}))
+    self.slow_messages(False)
+    self.assert_locked_until_main_cycles()
+
+  @parameterized.expand([("replayed_sample", {"repeat": True}, 1), ("same_panda_report", {}, 1), ("new_sample", {"main": False}, 0),
+                         ("new_panda_report", {"panda": TraceTestCase.MAIN_OFF}, 0)])
+  def test_only_a_new_main_off_unlocks(self, name, sample, locked):
+    self.steer()
+    self.cycle(main=name == "same_panda_report", panda=self.MAIN_OFF | {"faults": ["relayMalfunction"]} if name == "same_panda_report" else None,
+               steerFaultPermanent=name != "same_panda_report")
+    self.cycle(**sample)
+    assert self.resumes() != locked
+
+  @parameterized.expand([
+    ("brake", {"brakePressed": True, "vEgo": 5.}),
+    ("brake_to_standstill", {"brakePressed": True, "vEgo": 0., "standstill": True}),
+    ("standstill", {"vEgo": 0., "standstill": True}),
+    ("neutral", {"gearShifter": GearShifter.neutral}),
+    ("reverse", {"gearShifter": GearShifter.reverse}),
+    ("main_off", {"main": False}),
+    ("main_off_panda", {"panda": TraceTestCase.MAIN_OFF}),
+    ("override", {"steeringPressed": True}),
+    ("gas", {"gasPressed": True}),
+    ("blinker", {"leftBlinker": True}),
+    ("door_at_a_stop", {"brakePressed": True, "vEgo": 0., "standstill": True, "doorOpen": True}),
+    ("seatbelt_at_a_stop", {"brakePressed": True, "vEgo": 0., "standstill": True, "seatbeltUnlatched": True}),
+  ])
+  def test_normal_pauses_resume(self, name, pause):
+    self.sd.always_on_lateral_pause_speed = 10.
+    for cruise in (False, True):
+      self.steer(cruise)
+      for _ in range(self.COUNTDOWN + 20):
+        self.cycle(**pause)
+      assert self.resumes()
+      self.cycle(main=False)
+
+  def test_steering_fault_during_a_pause_does_not_lock_out(self):
+    self.sd.always_on_lateral_pause_speed = 10.
+    self.steer()
+    for fault in (False, True, True, False):
+      self.cycle(brakePressed=True, vEgo=5., steerFaultTemporary=fault)
+    assert self.resumes()
+
+  @parameterized.expand([(299, False), (300, True), (301, True)])
+  def test_cruise_countdown_locks_out_before_aol_has_armed(self, canceled_at, locked):
+    self.cycle(panda=self.UNEXPLAINED)
+    assert self.cycle(cruise=True, panda=self.UNEXPLAINED)["active"]
+    self.slow_messages(True)
+    for i in range(self.COUNTDOWN + 2):
+      assert self.cycle(cruise=i < canceled_at, panda=self.UNEXPLAINED)["active"] == (i < min(canceled_at, self.COUNTDOWN))
+    self.slow_messages(False)
+    if locked:
+      self.assert_locked_until_main_cycles()
+    else:
+      assert self.resumes()
+
+  def test_fault_clearing_as_the_countdown_ends_does_not_lock_out(self):
+    self.cycle(panda=self.UNEXPLAINED)
+    self.cycle(cruise=True, panda=self.UNEXPLAINED)
+    self.slow_messages(True)
+    for _ in range(self.COUNTDOWN):
+      self.cycle(cruise=True, panda=self.UNEXPLAINED)
+    self.slow_messages(False)
+    self.cycle(panda=self.UNEXPLAINED)
+    assert self.resumes()
+
+  @parameterized.expand([1, 298, 299, 300, 301])
+  def test_steering_fault_in_cruise_locks_out_before_aol_has_armed(self, canceled_at):
+    self.cycle(panda=self.UNEXPLAINED)
+    assert self.cycle(cruise=True, panda=self.UNEXPLAINED)["latActive"]
+    for i in range(310):
+      assert not self.cycle(cruise=i < canceled_at, panda=self.UNEXPLAINED, steerFaultTemporary=True)["latActive"]
+    self.assert_locked_until_main_cycles()
+
+  def test_cruise_cancel_keeps_steering(self):
+    self.steer(cruise=True)
+    for _ in range(5):
+      assert self.cycle() == self.STEERING
+
+  def test_gear_countdown_with_cruise_does_not_lock_out(self):
+    self.steer(cruise=True)
+    for _ in range(self.COUNTDOWN + 1):
+      self.cycle(cruise=True, gearShifter=GearShifter.neutral)
+    assert not self.flags()["active"]
+    assert self.resumes()
+
+  @parameterized.expand(["doorOpen", "seatbeltUnlatched"])
+  def test_open_car_while_moving_locks_out(self, field):
+    self.steer()
+    for _ in range(self.COUNTDOWN + 1):
+      self.cycle(panda={}, **{field: True})
+    self.assert_locked_until_main_cycles()
+
+  def test_set_engages_cruise_and_aol_stays_locked_after_it(self):
+    self.steer()
+    self.cycle(panda=self.UNEXPLAINED)
+    self.cycle(panda={})
+    for _ in range(5):
+      assert self.cycle(cruise=True, panda={}) == {"enabled": True, "active": True, "alwaysOnLateral": False,
+                                                  "lateralRequested": False, "latActive": True}
+    assert self.cycle(panda={}) == self.STOPPED
+    self.assert_locked_until_main_cycles()
+
+  def test_panda_main_off_unlocks_despite_stale_main_on(self):
+    self.steer()
+    self.cycle(panda=self.UNEXPLAINED)
+    for i in range(12):
+      assert self.cycle(panda=self.MAIN_OFF if i == 0 else None) == self.STOPPED
+    assert self.resumes()
+
+  @parameterized.expand([
+    ("invalid_can", {"main": False, "canValid": False}),
+    ("unready_panda", {"panda": TraceTestCase.MAIN_OFF | {"safetyParam": 8}}),
+    ("invalid_rx", {"panda": TraceTestCase.MAIN_OFF | {"safetyRxChecksInvalid": True}}),
+    ("repeated_main_on", {"repeat": True}),
+  ])
+  def test_untrusted_main_off_does_not_unlock(self, name, sample):
+    self.steer()
+    self.cycle(panda=self.UNEXPLAINED)
+    for _ in range(5):
+      self.cycle(**sample)
+    self.assert_locked_until_main_cycles()
+
+  def test_main_off_in_the_takeover_cycle_does_not_unlock(self):
+    self.steer()
+    self.cycle(main=False, panda={"safetyRxChecksInvalid": True})
+    self.assert_locked_until_main_cycles()
+
+  def test_main_off_must_be_followed_by_trusted_main_on(self):
+    self.steer()
+    self.cycle(panda=self.UNEXPLAINED)
+    self.cycle(main=False)
+    assert not self.resumes(canValid=False)
+    assert not self.resumes(main=False)
+    assert self.resumes()
+
+  def test_new_process_starts_unlocked(self):
+    self.steer()
+    self.cycle(panda=self.UNEXPLAINED)
+    assert not self.resumes()
+    self.sd.state_machine = StateMachine()
+    assert self.resumes()
+
+
 class TestLateralFaults(OpenpilotTestCase):
   @parameterized.expand([EventName.excessiveActuation, EventName.processNotRunning, EventName.espActive,
                          EventName.commIssue, EventName.cameraMalfunction, EventName.calibrationInvalid])
@@ -520,6 +790,9 @@ class TestLateralFaults(OpenpilotTestCase):
       machine.update(events, True, lateral_allowed=True)
       assert not machine.always_on_lateral
     events.clear()
+    machine.update(events, True, lateral_allowed=True)
+    assert not machine.always_on_lateral
+    machine.update(events, False, main_off_seen=True)
     machine.update(events, True, lateral_allowed=True)
     assert machine.always_on_lateral
 
