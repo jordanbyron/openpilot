@@ -5,6 +5,8 @@ from opendbc.car.subaru.values import CAR
 from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.selfdrive.selfdrived.state import StateMachine, State, SOFT_DISABLE_TIME
+from openpilot.selfdrive.controls.controlsd import Controls
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_CTRL
 from openpilot.cereal import log
 from openpilot.common.parameterized import parameterized
@@ -108,8 +110,9 @@ class TestAlwaysOnLateralGate(OpenpilotTestCase):
     assert not self._update(make_CS(**{fault: True}))
 
 
-class TestLateralSafety(OpenpilotTestCase):
-  def setup_method(self):
+class LateralSafetyTestCase(OpenpilotTestCase):
+  def setUp(self):
+    super().setUp()
     CP = CarInterface.get_non_essential_params(CAR.SUBARU_IMPREZA)
     CP.alternativeExperience = ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL
     sd = SelfdriveD(CP)
@@ -133,6 +136,8 @@ class TestLateralSafety(OpenpilotTestCase):
       sd.sm.logMonoTime["pandaStates"] = max(sd.sm.logMonoTime["pandaStates"], sd.lateral_request_time) + 1
       sd.step()
 
+
+class TestLateralSafety(LateralSafetyTestCase):
   def test_pause_cannot_reuse_old_permission(self):
     sd = self.sd
     self.arm()
@@ -273,6 +278,215 @@ class TestLateralSafety(OpenpilotTestCase):
     assert not sd.state_machine.always_on_lateral
     assert EventName.steerTempUnavailable in sd.events.names
     assert ET.SOFT_DISABLE in sd.state_machine.current_alert_types
+
+
+class TestMainOffTraces(LateralSafetyTestCase):
+  """Cycle-by-cycle traces. Each cycle has its own carState sample, and pandaStates only changes when a report is passed."""
+  STOPPED = {"enabled": False, "active": False, "alwaysOnLateral": False, "lateralRequested": False, "latActive": False}
+  NO_ENTRY = ("openpilot Unavailable", "Enable Adaptive Cruise to Engage")
+  # whether carState shows cruise engaged before the panda's report, and in the stale samples after it
+  CRUISE = {"disabled": (False, False), "active": (True, True), "enabling": (False, True), "canceled": (True, False)}
+  MAIN_OFF = {"aolAllowed": False, "controlsAllowed": False, "accMainOff": True}
+  UNEXPLAINED = {"aolAllowed": False}
+
+  def setUp(self):
+    super().setUp()
+    self.sample.stop()
+    self.sd.sm.data["deviceState"] = log.DeviceState.new_message(freeSpacePercent=100)
+    self.sd.startup_event = None
+    Params().put("CarParams", self.sd.CP.to_bytes(), block=True)
+    self.controls = Controls()
+    for service in self.controls.sm.services:
+      self.controls.sm.alive[service] = self.controls.sm.valid[service] = True
+    self.published = {}
+    for target, attribute, replacement in ((self.sd, "data_sample", lambda: self.car_sample),
+                                           (self.sd.pm, "send", self.publish), (self.controls.pm, "send", self.publish)):
+      p = patch.object(target, attribute, side_effect=replacement)
+      p.start()
+      self.addCleanup(p.stop)
+
+  def publish(self, service, msg):
+    self.published[service] = msg.as_reader()
+
+  def cycle(self, main=True, cruise=False, panda=None, repeat=False, **car_state):
+    sd = self.sd
+    if repeat:
+      self.car_sample = sd.CS_prev
+    else:
+      self.car_sample = make_CS(**{"cruiseState.available": main, "cruiseState.enabled": cruise}, **car_state).as_reader()
+    sd.sm.frame += 1
+    if panda is not None:
+      values = {"safetyModel": "subaru", "aolAllowed": True, "controlsAllowed": True, "alternativeExperience": sd.CP.alternativeExperience}
+      sd.sm.data["pandaStates"] = [log.PandaState.new_message(**(values | panda))]
+      sd.sm.logMonoTime["pandaStates"] = max(sd.sm.logMonoTime["pandaStates"], sd.lateral_request_time) + 1
+    sd.step()
+    self.controls.sm.data["selfdriveState"] = self.published["selfdriveState"].selfdriveState
+    self.controls.sm.data["carState"] = self.car_sample
+    self.controls.publish(*self.controls.state_control())
+    sd.sm.data["carControl"] = self.published["carControl"].carControl
+    return self.flags()
+
+  def flags(self):
+    ss = self.published["selfdriveState"].selfdriveState
+    flags = {f: getattr(ss, f) for f in ("enabled", "active", "alwaysOnLateral", "lateralRequested")}
+    return flags | {"latActive": self.published["carControl"].carControl.latActive}
+
+  def cancels_cruise(self):
+    return self.published["carControl"].carControl.cruiseControl.cancel
+
+  def alert(self):
+    ss = self.published["selfdriveState"].selfdriveState
+    return ss.alertText1, ss.alertText2
+
+  def steer(self, cruise=False):
+    self.cycle()
+    self.cycle(panda={})
+    assert self.cycle(panda={}) == self.STOPPED | {"alwaysOnLateral": True, "lateralRequested": True, "latActive": True}
+    if cruise:
+      assert all(self.cycle(cruise=True).values())
+
+  def assert_quiet_stop(self, alert=("", "")):
+    assert self.flags() == self.STOPPED
+    assert self.alert() == alert
+    assert EventName.controlsMismatch not in self.sd.events.names
+    assert self.sd.events.names.count(EventName.wrongCarMode) == 1
+
+  def assert_takeover(self):
+    assert not self.flags()["alwaysOnLateral"] and not self.flags()["active"]
+    assert self.alert() == ("TAKE CONTROL IMMEDIATELY", "Controls Mismatch")
+
+  @parameterized.expand([(c, lead) for c in CRUISE for lead in (0, 1, 2, 3, 12)])
+  def test_main_off_is_quiet_when_panda_leads(self, cruise, lead):
+    before, stale = self.CRUISE[cruise]
+    alert = self.NO_ENTRY if cruise == "enabling" and lead else ("", "")
+    self.steer(before)
+    for i in range(lead):
+      self.cycle(cruise=stale, panda=self.MAIN_OFF if i == 0 else None)
+      self.assert_quiet_stop(alert)
+      assert self.cancels_cruise() == stale
+    for i in range(5):
+      self.cycle(main=False, panda=self.MAIN_OFF if lead == i == 0 else None)
+      self.assert_quiet_stop(alert)
+
+  @parameterized.expand(list(CRUISE))
+  def test_permission_lost_with_main_on_alerts_in_the_same_cycle(self, cruise):
+    before, after = self.CRUISE[cruise]
+    self.steer(before)
+    self.cycle(cruise=after, panda=self.UNEXPLAINED)
+    assert self.flags() == self.STOPPED
+    self.assert_takeover()
+    for _ in range(5):
+      self.cycle(cruise=False)
+      self.assert_takeover()
+
+  @parameterized.expand([(c, lead) for c in ("disabled", "active") for lead in (1, 2, 3, 10)])
+  def test_main_off_is_quiet_when_car_state_leads(self, cruise, lead):
+    self.steer(self.CRUISE[cruise][0])
+    for _ in range(lead):
+      self.cycle(main=False)
+      self.assert_quiet_stop()
+    for _ in range(5):
+      self.cycle(main=False, panda=self.MAIN_OFF)
+      self.assert_quiet_stop()
+
+  @parameterized.expand(["disabled", "active"])
+  def test_main_off_is_quiet_when_a_sample_repeats(self, cruise):
+    self.steer(self.CRUISE[cruise][0])
+    self.cycle(repeat=True, panda=self.MAIN_OFF)
+    for _ in range(3):
+      self.assert_quiet_stop()
+      self.cycle(repeat=True)
+    self.cycle(main=False)
+    self.assert_quiet_stop()
+
+  def test_main_off_after_an_unexplained_loss_keeps_the_alert(self):
+    self.steer()
+    self.cycle(panda=self.UNEXPLAINED)
+    self.assert_takeover()
+    for _ in range(5):
+      assert self.cycle(main=False, panda=self.MAIN_OFF) == self.STOPPED
+      self.assert_takeover()
+
+  @parameterized.expand([
+    ("field_absent", {"aolAllowed": False}),
+    ("invalid_rx", {"safetyRxChecksInvalid": True}),
+    ("wrong_model", {"safetyModel": "noOutput"}),
+    ("wrong_param", {"safetyParam": 8}),
+    ("wrong_experience", {"alternativeExperience": 0}),
+  ])
+  def test_main_off_needs_a_ready_panda_to_confirm_it(self, name, panda):
+    self.steer()
+    trusted = {} if name == "field_absent" else self.MAIN_OFF
+    assert self.cycle(main=False, panda=trusted | panda) == self.STOPPED
+    self.assert_takeover()
+
+  def test_stale_panda_cannot_confirm_main_off(self):
+    self.steer()
+    self.sd.sm.alive["pandaStates"] = False
+    assert self.cycle(main=False, panda=self.MAIN_OFF) == self.STOPPED
+    self.assert_takeover()
+
+  def test_main_off_does_not_hide_another_fault(self):
+    self.steer()
+    assert self.cycle(panda=self.MAIN_OFF | {"faults": ["relayMalfunction"]}) == self.STOPPED
+    assert self.alert()[0] == "TAKE CONTROL IMMEDIATELY"
+
+  def test_recovery_needs_main_on_and_fresh_permission(self):
+    self.steer()
+    self.cycle(panda=self.MAIN_OFF)
+    for _ in range(12):
+      self.cycle(panda=self.MAIN_OFF)
+      self.assert_quiet_stop()
+    requested = self.STOPPED | {"lateralRequested": True}
+    assert self.cycle(panda={}) == requested
+    assert self.cycle() == requested
+    assert self.cycle(panda={}) == requested
+    assert self.cycle(panda={}) == requested | {"alwaysOnLateral": True, "latActive": True}
+
+  @parameterized.expand(["before", "after"])
+  def test_set_during_the_veto_must_be_pressed_again(self, cancel_takes_effect):
+    self.cycle(main=False, panda=self.MAIN_OFF)
+    for _ in range(3):
+      assert self.cycle(cruise=True) == self.STOPPED
+      assert self.cancels_cruise()
+    assert self.alert() == self.NO_ENTRY
+    if cancel_takes_effect == "before":
+      self.cycle(cruise=False)
+    for _ in range(5):
+      assert not self.cycle(cruise=cancel_takes_effect == "after", panda=self.UNEXPLAINED)["active"]
+    self.cycle(cruise=False)
+    assert self.cycle(cruise=True)["active"]
+    assert self.flags()["latActive"] and not self.cancels_cruise()
+
+  @parameterized.expand(["seatbelt", "storage"])
+  def test_set_rejected_for_another_reason_stays_rejected_when_the_veto_clears(self, reason):
+    self.cycle(main=False, panda=self.MAIN_OFF)
+    self.sd.sm.data["deviceState"] = log.DeviceState.new_message(freeSpacePercent=1 if reason == "storage" else 100)
+    self.cycle(cruise=True, seatbeltUnlatched=reason == "seatbelt")
+    self.sd.sm.data["deviceState"] = log.DeviceState.new_message(freeSpacePercent=100)
+    for _ in range(5):
+      assert not self.cycle(cruise=True, panda=self.UNEXPLAINED)["active"]
+      assert not self.flags()["latActive"] and self.cancels_cruise()
+
+  @parameterized.expand([
+    ("reversed", {"aolAllowed": False}),
+    ("no_permission", {"aolAllowed": False, "controlsAllowed": False}),
+    ("wrong_param", MAIN_OFF | {"safetyParam": 8}),
+  ])
+  def test_stale_cruise_cannot_engage_when_confirmation_is_lost(self, name, panda):
+    self.steer(cruise=True)
+    for i in range(10):
+      assert self.cycle(cruise=True, panda=self.MAIN_OFF if i == 0 else None) == self.STOPPED
+    for i in range(5):
+      flags = self.cycle(cruise=True, panda=panda if i == 0 else None)
+      assert not (flags["enabled"] or flags["active"] or flags["latActive"])
+      assert self.cancels_cruise()
+
+  def test_unconfirmed_main_at_startup_adds_no_events(self):
+    self.cycle(panda={"aolAllowed": False, "controlsAllowed": False})
+    assert EventName.wrongCarMode not in self.sd.events.names
+    assert self.alert() == ("", "")
+    assert self.cycle(cruise=True, panda={"aolAllowed": False})["enabled"]
 
 
 class TestLateralFaults(OpenpilotTestCase):
