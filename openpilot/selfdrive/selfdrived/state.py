@@ -111,7 +111,11 @@ class StateMachine:
     # Steering-only operation must never enter an enabled cruise state to run its
     # takeover countdown. Continue an existing countdown if cruise was canceled.
     if not enabled and (self.always_on_lateral or always_on_lateral):
-      if events.contains(ET.SOFT_DISABLE):
+      if events.parking():
+        # AOL isn't steering a stopped car, so there is nothing to hand back and no reason to warn.
+        self.soft_disable_timer = 0
+        always_on_lateral = False
+      elif events.contains(ET.SOFT_DISABLE):
         if self.always_on_lateral:
           if events.requires_lateral_takeover():
             self.soft_disable_timer = 0

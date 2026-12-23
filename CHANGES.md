@@ -178,6 +178,9 @@ with warnings only while the gate stays open and fresh feedback confirms steerin
 - Recoverable soft faults warn the driver and allow up to three seconds for recovery.
   Canceling cruise during that countdown preserves the time remaining. Steering
   cannot start or restart while a soft fault persists.
+- Leaving a driving gear, opening a door or unbuckling at a braked stop ends AOL silently, because it
+  isn't steering a stopped car. The same actions still warn while rolling, off the brake, with cruise
+  engaged or alongside another soft fault. AOL can resume once they clear.
 - Steering loss, missing processes, unavailable model data, camera malfunction, excessive
   actuation, invalid calibration and active stability control require immediate takeover.
 - When a fault ends steering, at once or after its countdown, AOL stays off until cruise main is
