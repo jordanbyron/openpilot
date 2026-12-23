@@ -180,7 +180,18 @@ with warnings only while the gate stays open and fresh feedback confirms steerin
   cannot start or restart while a soft fault persists.
 - Steering loss, missing processes, unavailable model data, camera malfunction, excessive
   actuation, invalid calibration and active stability control require immediate takeover.
-  Steering can resume once the fault clears and all arming conditions are satisfied.
+- When a fault ends steering, at once or after its countdown, AOL stays off until cruise main is
+  switched off and then on. A temporary or permanent steering fault counts even when `carEvents`
+  shows a milder warning, and even if cruise carries on. A soft fault that clears inside its
+  countdown does not lock AOL.
+  - The driver pausing AOL, canceling cruise or switching main off never locks it. Neither does
+    leaving a driving gear, or a door or seatbelt opened at a braked stop.
+  - Only main off seen after the fault counts, in a new valid `carState` or a new `accMainOff`
+    report from a ready panda.
+  - SET still engages cruise. With AOL locked, cruise engages and handles lost panda permission as if
+    AOL were switched off. If the panda withdraws cruise permission without another fault, the 2 s
+    mismatch check catches it. When cruise ends, steering ends too.
+  - `StateMachine` keeps the lock in memory, so restarting `selfdrived` clears it.
 - **A gas-pedal press (`ET.USER_DISABLE`) does not stop AOL**, and the default pause speed is `0.0`,
   meaning a brake press never pauses steering. Pause options are 0/5/10/15 mph.
 - With AOL enabled, one invalid checked frame sets

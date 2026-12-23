@@ -618,8 +618,12 @@ class SelfdriveD:
         request_lateral = self.panda_ready and not self.panda_main_off and \
                           self.aol_gate.update(CS, self.events, self.sm['extrinsicsCalibration'].calPerc, self.always_on_lateral_pause_speed)
       lateral_active = self.sm.alive['carControl'] and self.sm.valid['carControl'] and self.sm['carControl'].latActive
+      # A repeated sample or report is not new evidence that the driver switched main off.
+      main_off_seen = (CS is not self.CS_prev and CS.canValid and not CS.cruiseState.available) or \
+                      (self.panda_main_off and self.sm.updated['pandaStates'])
       self.enabled, self.active = self.state_machine.update(self.events, request_lateral, lateral_active=lateral_active,
-                                                           lateral_allowed=self.panda_lateral_allowed)
+                                                           lateral_allowed=self.panda_lateral_allowed, main_off_seen=main_off_seen,
+                                                           steering_fault=CS.steerFaultTemporary or CS.steerFaultPermanent)
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)
